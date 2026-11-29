@@ -1,8 +1,11 @@
 #include "quickaccessmodel.h"
 #include "iconreference.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QMetaObject>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
@@ -10,6 +13,10 @@
 #include <QVariantList>
 #include <QVariantMap>
 
+#include <chrono>
+#include <future>
+#include <memory>
+#include <thread>
 #include <utility>
 
 QuickAccessModel::QuickAccessModel(QObject *parent)
@@ -353,9 +360,45 @@ void QuickAccessModel::setLastLocation(const QString &location)
     // Normalize/deduplicate history without probing or deleting older visits.
     pruneRecentLocations();
 
-    if (!isReachableHistoryLocation(normalized))
+    const QUrl url(normalized);
+    if (!url.isLocalFile() && url.scheme() != QStringLiteral("admin")) {
+        if (isReachableHistoryLocation(normalized))
+            recordLastLocation(normalized);
         return;
+    }
 
+    // Local paths are stat()ed to keep never-visited paths out of history.
+    // On an unreachable network mount (CIFS/NFS) stat blocks until the kernel
+    // gives up (~10 s), so probe off the GUI thread. Local disks answer within
+    // the short wait and keep the synchronous behaviour; a slow mount is
+    // recorded when its answer arrives, unless a newer visit came first.
+    const quint64 serial = ++m_historySerial;
+    auto ready = std::make_shared<std::promise<bool>>();
+    std::future<bool> answer = ready->get_future();
+    std::thread([normalized, ready, serial, model = QPointer<QuickAccessModel>(this)] {
+        const bool reachable = isReachableHistoryLocation(normalized);
+        ready->set_value(reachable);
+        if (!reachable)
+            return;
+        // Runs on the GUI thread, where the model is deleted, so the guard
+        // check is race free.
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [model, normalized, serial] {
+            if (model && model->m_historySerial == serial && model->m_pendingHistoryProbe)
+                model->recordLastLocation(normalized);
+        }, Qt::QueuedConnection);
+    }).detach();
+    m_pendingHistoryProbe = false;
+    if (answer.wait_for(std::chrono::milliseconds(150)) != std::future_status::ready) {
+        m_pendingHistoryProbe = true;
+        return;
+    }
+    if (answer.get())
+        recordLastLocation(normalized);
+}
+
+void QuickAccessModel::recordLastLocation(const QString &normalized)
+{
+    m_pendingHistoryProbe = false;
     const bool lastChanged = normalized != m_lastLocation;
     const bool historyChanged = m_recentLocations.isEmpty()
             || m_recentLocations.first() != normalized;

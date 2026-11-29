@@ -59,9 +59,12 @@ private:
     static QString defaultTitle(const QString &location);
     static QString safeIcon(const QString &icon);
     static bool isReachableHistoryLocation(const QString &location);
+    void recordLastLocation(const QString &normalized);
     int shortcutIndexForRow(int row) const;
 
     QString m_lastLocation;
+    quint64 m_historySerial = 0;
+    bool m_pendingHistoryProbe = false;
     QString m_fixedTitle;
     QString m_fixedIcon = QStringLiteral("folder.svg");
     QStringList m_recentLocations;
