@@ -99,6 +99,9 @@ ApplicationWindow {
         QApplication::sendEvent(window, &press); QApplication::sendEvent(window, &release); pause(15);
     };
     auto type = [&](const QString &text) {
+        // Ctrl+U first: a shell without line editing (dash, Debian's /bin/sh)
+        // keeps earlier keys such as Delete's escape sequence on the line.
+        key(Qt::Key_U, Qt::ControlModifier, QString(QChar(0x15)));
         for (const QChar ch : text) {
             const int code = ch == u' ' ? Qt::Key_Space : ch.isLetter() ? Qt::Key_A + (ch.toUpper().unicode() - 'A') : 0;
             key(code, Qt::NoModifier, QString(ch));
