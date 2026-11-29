@@ -32,7 +32,10 @@
 #include <KService>
 #include <KWindowSystem>
 #include <KStartupInfo>
+#include <chrono>
+#include <future>
 #include <memory>
+#include <thread>
 #include <unistd.h>
 
 #include "storagemodel.h"
@@ -228,7 +231,17 @@ static bool isExistingLocalFileTarget(const QString &target, QUrl *itemUrl = nul
         return false;
 
     const QFileInfo info(normalized.toLocalFile());
-    if (!info.exists() || !info.isFile())
+    // A target on an unreachable network share (CIFS/NFS) blocks stat() until
+    // the kernel gives up, which would stall startup or the running window.
+    // Stat it on a throwaway thread; on timeout treat the target as a folder,
+    // whose listing then reports the problem asynchronously.
+    auto isFile = std::make_shared<std::promise<bool>>();
+    std::future<bool> answer = isFile->get_future();
+    std::thread([path = info.filePath(), isFile] {
+        const QFileInfo probe(path);
+        isFile->set_value(probe.exists() && probe.isFile());
+    }).detach();
+    if (answer.wait_for(std::chrono::milliseconds(2500)) != std::future_status::ready || !answer.get())
         return false;
 
     if (itemUrl)
