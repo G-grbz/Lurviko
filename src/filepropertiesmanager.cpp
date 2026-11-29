@@ -328,6 +328,29 @@ void FilePropertiesManager::attachSizeIndex()
     update();
 }
 
+void FilePropertiesManager::attachCachedSource(FilePropertiesManager *source, int generation)
+{
+    DirectorySizeIndex::instance()->retain(this, m_path);
+    m_cachedSource = source;
+    ++source->m_cachedReaders;
+    const auto update = [this, source, generation] {
+        if (generation != m_generation) return;
+        m_totalSize = source->m_totalSize;
+        m_fileCount = source->m_fileCount;
+        m_folderCount = source->m_folderCount;
+        m_childStats = source->m_childStats;
+        m_statsReady = source->m_statsReady;
+        m_statsAvailable = source->m_statsAvailable;
+        m_statsState = source->m_statsState; m_statsError = source->m_statsError;
+        m_statsDemand = source->m_statsDemand;
+        setCalculating(source->calculating());
+        emit propertiesChanged();
+    };
+    m_cachedPropertiesConnection = connect(source, &FilePropertiesManager::propertiesChanged, this, update);
+    m_cachedCalculatingConnection = connect(source, &FilePropertiesManager::calculatingChanged, this, update);
+    update();
+}
+
 void FilePropertiesManager::inspectInternal(const QString &urlOrPath, bool cached)
 {
     if (!m_accessBusy) {
@@ -348,6 +371,38 @@ void FilePropertiesManager::inspectInternal(const QString &urlOrPath, bool cache
     }
     m_localFile = url.isLocalFile();
     const QString local = url.isLocalFile() ? url.toLocalFile() : urlOrPath;
+    if (cached && m_localFile) {
+        // The cached entry point serves the footer's folder size for the
+        // displayed directory: it needs nothing but the size index, which
+        // works off-thread. Skip the stat/lstat/icon/permission probes below:
+        // on an unreachable network share (CIFS/NFS) each one blocks the GUI
+        // thread until the kernel gives up, freezing the whole window.
+        m_path = QDir::cleanPath(QDir(local).absolutePath());
+        m_selection = {m_path};
+        const int slash = m_path.lastIndexOf(QLatin1Char('/'));
+        m_commonLocation = slash > 0 ? m_path.left(slash) : QStringLiteral("/");
+        m_name = m_path.mid(slash + 1);
+        m_directory = true;
+        m_selectedFolders = 1;
+        m_selectedLinks = m_selectedFiles = 0;
+        m_linkType.clear();
+        m_linkTarget.clear();
+        m_linkTargetExists = false;
+        m_inode = 0;
+        m_linkCount = 1;
+        m_totalSize = 0;
+        m_fileCount = m_folderCount = 0;
+        m_created = m_modified = m_accessed = QDateTime();
+        m_iconName.clear();
+        emit propertiesChanged();
+        if (auto *source = cachedStats(m_path)) {
+            attachCachedSource(source, generation);
+            return;
+        }
+        if (reuseStatsOrWait({m_path}, false, generation)) return;
+        attachSizeIndex();
+        return;
+    }
     const QFileInfo info(local);
 
     m_linkType.clear();
@@ -403,25 +458,7 @@ void FilePropertiesManager::inspectInternal(const QString &urlOrPath, bool cache
 
     if (cached && m_localFile && (m_directory || !info.exists())) {
         if (auto *source = cachedStats(m_path)) {
-            DirectorySizeIndex::instance()->retain(this, m_path);
-            m_cachedSource = source;
-            ++source->m_cachedReaders;
-            const auto update = [this, source, generation] {
-                if (generation != m_generation) return;
-                m_totalSize = source->m_totalSize;
-                m_fileCount = source->m_fileCount;
-                m_folderCount = source->m_folderCount;
-                m_childStats = source->m_childStats;
-                m_statsReady = source->m_statsReady;
-                m_statsAvailable = source->m_statsAvailable;
-                m_statsState = source->m_statsState; m_statsError = source->m_statsError;
-                m_statsDemand = source->m_statsDemand;
-                setCalculating(source->calculating());
-                emit propertiesChanged();
-            };
-            m_cachedPropertiesConnection = connect(source, &FilePropertiesManager::propertiesChanged, this, update);
-            m_cachedCalculatingConnection = connect(source, &FilePropertiesManager::calculatingChanged, this, update);
-            update();
+            attachCachedSource(source, generation);
             return;
         }
     }

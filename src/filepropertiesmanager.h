@@ -147,6 +147,7 @@ private:
 
     bool reuseStatsOrWait(const QStringList &paths, bool selection, int generation);
     void inspectInternal(const QString &urlOrPath, bool cached);
+    void attachCachedSource(FilePropertiesManager *source, int generation);
     void attachSizeIndex();
     static FilePropertiesManager *cachedStats(const QString &path, bool lookupOnly = false);
     QPointer<FilePropertiesManager> m_cachedSource;
