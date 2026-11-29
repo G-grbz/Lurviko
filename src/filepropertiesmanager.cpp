@@ -156,12 +156,17 @@ void FilePropertiesManager::cancelInspection()
         m_waitingStatsDemand->fetch_sub(1, std::memory_order_relaxed);
         m_waitingStatsDemand.reset();
     }
+    // QML bindings derived from these (BrowserPane.directorySizeSettled) must
+    // see the reset; a stale "settled" kept a re-shown pane from asking again.
+    const bool statsChanged = m_statsReady || m_statsAvailable || !m_statsState.isEmpty()
+        || !m_statsError.isEmpty() || !m_childStats.isEmpty();
     m_statsReady = false;
     m_statsAvailable = false;
     m_statsState.clear(); m_statsError.clear();
     m_childStats.clear();
     if (m_statsCancelled) m_statsCancelled->store(true);
     setCalculating(false);
+    if (statsChanged) emit propertiesChanged();
 }
 
 // Share the visible directory's recursive snapshot with Properties. Each
