@@ -1432,7 +1432,7 @@ bool TerminalView::handleLocalShortcut(QKeyEvent *event)
             if (!primary)
                 return false;
             scroll.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA;
-            scroll.value.delta = (key == Qt::Key_PageUp ? -1 : 1) * qMax(1, m_rows - 1);
+            scroll.value.delta = intptr_t(key == Qt::Key_PageUp ? -1 : 1) * intptr_t(qMax(1, m_rows - 1));
             break;
         case Qt::Key_Home:
         case Qt::Key_End:
