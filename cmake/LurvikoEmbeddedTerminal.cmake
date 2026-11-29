@@ -96,6 +96,13 @@ FetchContent_Declare(ghostty
 )
 message(STATUS "Embedded terminal: using libghostty-vt ${LURVIKO_GHOSTTY_VT_VERSION} with Zig ${_lurviko_zig_version} (${ZIG_EXECUTABLE})")
 FetchContent_MakeAvailable(ghostty)
+# The engine is linked statically, so none of libghostty-vt's own install
+# rules (static and shared library, headers, CMake package files) belong in
+# Lurviko's packages. rpmbuild even fails on its static archive: brp-strip
+# cannot unpack members that Zig names `.zig-cache/o/<hash>/<file>.o`.
+# Excluding the directory drops those rules; ghostty-vt-static still depends
+# on the zig build, so the library is built when Lurviko needs it.
+set_property(DIRECTORY "${ghostty_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 
 if(NOT TARGET ghostty-vt-static)
     _lurviko_terminal_unavailable("libghostty-vt did not provide the ghostty-vt-static target")
