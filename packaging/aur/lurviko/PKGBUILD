@@ -53,7 +53,7 @@ optdepends=(
 install=lurviko.install
 source=("Lurviko-${pkgver}-${pkgrel}.tar::${url}/releases/download/v${pkgver}/Lurviko-${pkgver}.tar")
 # SHA-256 of the reproducible v1.7.0 source archive.
-sha256sums=('3b451a79d6e886f222c40f41ddacd5e64ac54b11ca03f341b9e7d8f42ce02cdf')
+sha256sums=('d4af84afd2dec429a3f5ab85501d887710562b4d746975c9ffb6652f15ae1488')
 
 prepare() {
   # Installed workers are found in /usr/share/Lurviko. Do not embed the
