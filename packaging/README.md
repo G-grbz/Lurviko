@@ -59,6 +59,14 @@ Qt platform plugins, KIO workers, KDE libraries and graphics drivers matter.
 
 - Native build host with supported **Qt 6.8+**, **KDE Frameworks 6**,
   **OpenSSL 3.2+**, C++17, CMake, Ninja and package-specific tools.
+- Embedded terminal: every package is built with
+  `-DLURVIKO_EMBEDDED_TERMINAL=ON`. libghostty-vt is compiled from source and
+  linked statically, so packages gain no runtime dependency. The build needs
+  Zig 0.17.x: `build-native.sh` and `build-appimage.sh` fetch the pinned,
+  checksum-verified toolchain with `fetch-zig.sh` (Debian has no Zig, Fedora 43
+  ships 0.16); the Arch recipes use the repository `zig` and fall back to
+  `fetch-zig.sh` when it is not 0.17.x. Building downloads the pinned
+  libghostty-vt source and its Zig dependencies, so it needs network access.
 - DEB: `dpkg-deb`, `dpkg-shlibdeps` (from `dpkg-dev`), and the corresponding
   Qt/KF6 development packages. CPack adds ELF dependencies; QML imports have
   explicit package dependencies in `packaging/native/CPack.cmake`.

@@ -16,6 +16,11 @@
 #include <functional>
 #include <utility>
 
+#ifdef Q_OS_LINUX
+#include <csignal>
+#include <sys/prctl.h>
+#endif
+
 namespace {
 static const QSet<QString> kIgnoredFs = {
     QStringLiteral("proc"), QStringLiteral("sysfs"), QStringLiteral("devtmpfs"),
@@ -624,6 +629,13 @@ void StorageModel::refresh()
 
 void StorageModel::startDeviceMonitor()
 {
+#ifdef Q_OS_LINUX
+    // The destructor stops the monitor on a normal exit, but not when
+    // Lurviko is terminated by a signal (logout, kill) or crashes: the
+    // helper would then live on, one more per session. Let the kernel stop
+    // it together with Lurviko.
+    m_udevMonitor.setChildProcessModifier([] { ::prctl(PR_SET_PDEATHSIG, SIGTERM); });
+#endif
     connect(&m_udevMonitor, &QProcess::readyReadStandardOutput, this, [this] {
         m_udevMonitor.readAllStandardOutput();
         queueRefresh();

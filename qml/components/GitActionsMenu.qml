@@ -15,7 +15,14 @@ GMenu {
     GMenuItem { objectName: "gitCommitAction"; text: menu.tr ? "Commit oluştur…" : "Create commit…"; icon.source: AppTheme.icon("edit.svg"); onTriggered: menu.requested("commit", menu.controller) }
     GMenuItem { objectName: "gitSyncAction"; text: menu.tr ? "Depoyu eşitle" : "Synchronize repository"; icon.source: AppTheme.icon("refresh.svg"); onTriggered: menu.requested("sync", menu.controller) }
     GMenuSeparator {}
-    GMenuItem { text: "Push"; icon.name: "go-up"; onTriggered: menu.requested("push", menu.controller) }
+    // Opens the review of unpushed commits; nothing is sent before confirmation.
+    GMenuItem {
+        objectName: "gitPushAction"
+        readonly property int pending: menu.controller !== null && menu.controller.info.unpushedKnown ? Number(menu.controller.info.unpushed || 0) : 0
+        text: pending > 0 ? "Push… (" + pending + ")" : "Push…"
+        icon.name: "go-up"
+        onTriggered: menu.requested("push", menu.controller)
+    }
     GMenuItem { text: "Pull"; icon.name: "go-down"; onTriggered: menu.requested("pull", menu.controller) }
     GMenuItem { text: "Fetch"; icon.source: AppTheme.icon("refresh.svg"); onTriggered: menu.requested("fetch", menu.controller) }
     GMenuSeparator {}

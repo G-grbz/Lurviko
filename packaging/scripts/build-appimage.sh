@@ -65,7 +65,10 @@ if [[ -e "$appdir" ]]; then
   echo 'Choose a new LURVIKO_APPDIR or remove the previous test directory.' >&2
   exit 2
 fi
+# Embedded terminal engine: compiled from source, Zig is build-time only.
+zig="$(bash "$repo/packaging/scripts/fetch-zig.sh")"
 cmake -S "$repo" -B "$work" -G Ninja \
+  -DLURVIKO_EMBEDDED_TERMINAL=ON -DZIG_EXECUTABLE="$zig" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
   -DCMAKE_INSTALL_LIBEXECDIR=lib/lurviko \
   -DLURVIKO_PACKAGED_BUILD=ON \

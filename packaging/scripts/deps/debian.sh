@@ -6,7 +6,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
   build-essential cmake ninja-build extra-cmake-modules pkg-config git ca-certificates file \
-  dpkg-dev patchelf squashfs-tools zsync curl binutils \
+  dpkg-dev patchelf squashfs-tools zsync curl xz-utils binutils \
   qt6-base-dev qt6-base-private-dev qt6-declarative-dev qt6-declarative-private-dev \
   qt6-multimedia-dev libqt6networkauth6-dev qt6-svg-dev qt6-svg-plugins qt6-wayland \
   qt6-tools-dev qt6-tools-dev-tools libqt6sql6-sqlite \

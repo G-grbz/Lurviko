@@ -23,7 +23,7 @@ depends=(
   'kio' 'kservice' 'kwallet' 'kiconthemes' 'karchive' 'kwindowsystem' 'kcoreaddons'
   'openssl>=3.2' 'ffmpeg' 'hicolor-icon-theme'
 )
-makedepends=('cmake>=3.21' 'extra-cmake-modules' 'ninja')
+makedepends=('cmake>=3.21' 'extra-cmake-modules' 'ninja' 'zig')
 checkdepends=(
   'git'
   'python' 'python-pytest' 'python-cryptography' 'breeze-icons' 'desktop-file-utils'
@@ -68,7 +68,16 @@ pkgver() {
 }
 
 build() {
+  # The embedded terminal engine (libghostty-vt) is compiled from source.
+  # It needs Zig 0.17.x at build time only; use the pinned toolchain when the
+  # repository's Zig has moved to another series.
+  local zig=zig
+  if [[ "$(zig version 2>/dev/null)" != 0.17.* ]]; then
+    zig="$(bash "$(_source)/packaging/scripts/fetch-zig.sh" "${srcdir}/zig-toolchain")"
+  fi
   cmake -S "$(_source)" -B build -G Ninja \
+    -DLURVIKO_EMBEDDED_TERMINAL=ON \
+    -DZIG_EXECUTABLE="$(command -v "$zig" || echo "$zig")" \
     -DCMAKE_BUILD_TYPE=None \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DCMAKE_INSTALL_LIBDIR=lib \

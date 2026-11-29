@@ -92,6 +92,7 @@
 #include "subtitlestylemanager.h"
 #include "privatevaultmanager.h"
 #include "popupdismissfilter.h"
+#include "terminal/terminalsupport.h"
 
 static QUrl normalizeExternalUrl(const QUrl &input);
 
@@ -458,6 +459,7 @@ int main(int argc, char *argv[])
     qmlRegisterType<ImageGeometry>("Lurviko.Backend", 1, 0, "ImageGeometry");
     qmlRegisterType<ChecksumCalculator>("Lurviko.Backend", 1, 0, "ChecksumCalculator");
     qmlRegisterType<SftpDirectory>("Lurviko.Backend", 1, 0, "SftpDirectory");
+    LurvikoTerminal::registerQmlTypes();
     qmlRegisterSingletonType<KeyboardShortcutManager>("Lurviko.Backend", 1, 0, "KeyboardShortcuts",
         [](QQmlEngine *, QJSEngine *) -> QObject * { return new KeyboardShortcutManager; });
 

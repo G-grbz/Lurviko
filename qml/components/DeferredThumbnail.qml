@@ -70,11 +70,15 @@ Image {
         trackedMetadata = metadata
         trackedCandidate = candidateSource
 
-        if (isVideo && (metadataChanged || (newFile && recentlyModified))) {
-            // Only changing/new video files need the stability delay. An old,
-            // unchanged file can request its cached cover immediately when a
-            // directory delegate is recreated.
-            settledSource = ""
+        if (metadataChanged || (newFile && recentlyModified)) {
+            // A file that is still being written (download, copy, mux) is
+            // decoded once after it stops changing, not for every size update.
+            // An old, unchanged file requests its cached cover immediately when
+            // a directory delegate is recreated. Videos drop their preview
+            // meanwhile (a partial file renders a black frame); other kinds
+            // keep showing the previous preview instead of flickering.
+            if (isVideo || newFile)
+                settledSource = ""
             settleTimer.restart()
             return
         }

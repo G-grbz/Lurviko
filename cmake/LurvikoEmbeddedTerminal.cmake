@@ -1,0 +1,106 @@
+# Embedded terminal engine (libghostty-vt) -----------------------------------
+#
+# LURVIKO_EMBEDDED_TERMINAL:
+#   AUTO (default) - enable when a suitable Zig toolchain is available,
+#                    otherwise keep building without the embedded terminal.
+#   ON             - require it; configuration fails without Zig/KPty.
+#   OFF            - never build it.
+#
+# libghostty-vt is compiled from source with `zig build` and linked statically:
+# Zig is a *build-time* tool only and the engine needs nothing but libc at run
+# time. The PTY side uses glibc's forkpty() (src/terminal/terminalpty.cpp), so
+# the embedded terminal adds no runtime package dependency at all.
+#
+# Zig lookup order:
+#   1. -DZIG_EXECUTABLE=/path/to/zig
+#   2. <source>/.tools/zig-<version>/zig  (packaging/scripts/fetch-zig.sh)
+#   3. zig on PATH
+#
+# Offline builds: pass -DFETCHCONTENT_SOURCE_DIR_GHOSTTY=/path/to/ghostty
+# (an unpacked vt-${LURVIKO_GHOSTTY_VT_VERSION} source tree).
+
+set(LURVIKO_EMBEDDED_TERMINAL "AUTO" CACHE STRING
+    "Build the embedded terminal panel (libghostty-vt): AUTO, ON or OFF")
+set_property(CACHE LURVIKO_EMBEDDED_TERMINAL PROPERTY STRINGS AUTO ON OFF)
+
+set(LURVIKO_GHOSTTY_VT_VERSION "1.0.2")
+set(LURVIKO_GHOSTTY_VT_SHA256 "c5c138c4a5673999b6678a4c7b48791c195ea86376cbb2221460a826eeaa16fc")
+# libghostty-vt ${LURVIKO_GHOSTTY_VT_VERSION} declares minimum_zig_version 0.17.0.
+set(LURVIKO_ZIG_REQUIRED_SERIES "0.17")
+set(LURVIKO_ZIG_PINNED_VERSION "0.17.1")
+
+set(LURVIKO_HAS_EMBEDDED_TERMINAL OFF)
+
+string(TOUPPER "${LURVIKO_EMBEDDED_TERMINAL}" _lurviko_term_mode)
+if(NOT _lurviko_term_mode MATCHES "^(AUTO|ON|OFF)$")
+    message(FATAL_ERROR "LURVIKO_EMBEDDED_TERMINAL must be AUTO, ON or OFF (got '${LURVIKO_EMBEDDED_TERMINAL}')")
+endif()
+
+function(_lurviko_terminal_unavailable reason)
+    if(_lurviko_term_mode STREQUAL "ON")
+        message(FATAL_ERROR "Embedded terminal requested (LURVIKO_EMBEDDED_TERMINAL=ON) but ${reason}")
+    endif()
+    message(STATUS "Embedded terminal: disabled (${reason})")
+endfunction()
+
+if(_lurviko_term_mode STREQUAL "OFF")
+    message(STATUS "Embedded terminal: disabled (LURVIKO_EMBEDDED_TERMINAL=OFF)")
+    return()
+endif()
+
+# --- Zig ---------------------------------------------------------------------
+if(NOT ZIG_EXECUTABLE)
+    find_program(ZIG_EXECUTABLE zig
+        HINTS "${CMAKE_CURRENT_LIST_DIR}/../.tools/zig-${LURVIKO_ZIG_PINNED_VERSION}"
+        NO_CACHE)
+endif()
+if(NOT ZIG_EXECUTABLE)
+    _lurviko_terminal_unavailable(
+        "Zig ${LURVIKO_ZIG_REQUIRED_SERIES}.x was not found (run packaging/scripts/fetch-zig.sh)")
+    return()
+endif()
+
+execute_process(COMMAND "${ZIG_EXECUTABLE}" version
+    OUTPUT_VARIABLE _lurviko_zig_version
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _lurviko_zig_rc)
+if(NOT _lurviko_zig_rc EQUAL 0
+        OR NOT _lurviko_zig_version MATCHES "^${LURVIKO_ZIG_REQUIRED_SERIES}\\.[0-9]+$")
+    _lurviko_terminal_unavailable(
+        "${ZIG_EXECUTABLE} is version '${_lurviko_zig_version}', Zig ${LURVIKO_ZIG_REQUIRED_SERIES}.x is required "
+        "(run packaging/scripts/fetch-zig.sh)")
+    return()
+endif()
+# Ghostty's CMake wrapper reads this cache entry instead of searching again.
+set(ZIG_EXECUTABLE "${ZIG_EXECUTABLE}" CACHE FILEPATH "Zig compiler used for libghostty-vt" FORCE)
+
+# --- libghostty-vt -----------------------------------------------------------
+# - cpu=baseline: Zig defaults to the *build machine's* CPU (-mcpu=native),
+#   which would make packages crash on older CPUs. SIMD paths are still
+#   selected at run time by highway.
+# - Debug Lurviko builds still get an optimized engine: Zig Debug enables
+#   UBSan, whose runtime is not linked into a C++/Qt executable.
+set(_lurviko_zig_flags "-Dcpu=baseline")
+string(TOUPPER "${CMAKE_BUILD_TYPE}" _lurviko_bt)
+if(NOT _lurviko_bt MATCHES "^(RELEASE|MINSIZEREL|RELWITHDEBINFO)$")
+    list(APPEND _lurviko_zig_flags "-Doptimize=ReleaseFast")
+endif()
+set(GHOSTTY_ZIG_BUILD_FLAGS "${_lurviko_zig_flags}" CACHE STRING
+    "Additional flags passed to zig build for libghostty-vt" FORCE)
+
+include(FetchContent)
+FetchContent_Declare(ghostty
+    URL "https://github.com/ghostty-org/ghostty/archive/refs/tags/vt-${LURVIKO_GHOSTTY_VT_VERSION}.tar.gz"
+    URL_HASH "SHA256=${LURVIKO_GHOSTTY_VT_SHA256}"
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+message(STATUS "Embedded terminal: using libghostty-vt ${LURVIKO_GHOSTTY_VT_VERSION} with Zig ${_lurviko_zig_version} (${ZIG_EXECUTABLE})")
+FetchContent_MakeAvailable(ghostty)
+
+if(NOT TARGET ghostty-vt-static)
+    _lurviko_terminal_unavailable("libghostty-vt did not provide the ghostty-vt-static target")
+    return()
+endif()
+
+set(LURVIKO_HAS_EMBEDDED_TERMINAL ON)
+message(STATUS "Embedded terminal: enabled")

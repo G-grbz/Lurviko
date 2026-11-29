@@ -367,7 +367,7 @@ bool DirectorySizeIndex::request(const QString& value, bool force)
         return true;
     // An unreadable folder is as settled as a complete one: only a forced
     // refresh or the regular metadata check after 5 s looks at it again.
-    if ((s.complete || s.state == QStringLiteral("denied")) && !force) {
+    if ((s.complete || s.state == QStringLiteral("denied") || s.state == QStringLiteral("excluded")) && !force) {
         if (s.checkedAt.msecsTo(QDateTime::currentDateTimeUtc()) < 5000) return true;
         d->paths.insert(path); // on-demand metadata check; never a TTL timer
     }

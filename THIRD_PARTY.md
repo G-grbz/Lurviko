@@ -6,6 +6,10 @@ Lurviko's built-in subtitle engine preserves its [GNU General Public License v3 
 Whisper transcription and local AI translation run directly through this engine.
 Downloaded Python packages and AI models are not bundled in this repository; each has its own upstream license.
 
+## Embedded terminal engine
+
+The terminal panel (F4) statically links [libghostty-vt](https://github.com/ghostty-org/ghostty) 1.0.2 (**MIT License**), compiled from source at build time together with simdutf (Apache-2.0 OR MIT), Highway (Apache-2.0 OR BSD-3-Clause), Wuffs (MIT and Apache-2.0) and uucode (MIT, with Unicode Character Database tables under the Unicode License v3). Zig is used only to build it. The full notices are in [packaging/licenses/embedded-terminal-NOTICES.txt](packaging/licenses/embedded-terminal-NOTICES.txt) and are installed with the application. Builds without the embedded terminal do not contain this code.
+
 ## System dependencies
 
 Qt, KDE Frameworks, OpenSSL and optional helper programs are installed separately. Their licenses are provided by their respective upstream projects and distribution packages. The application source license does not replace those licenses.

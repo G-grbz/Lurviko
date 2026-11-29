@@ -13,10 +13,10 @@ GModalPopup {
     property var validation: ({ok: true})
     property string feedback: ""
     property bool confirmReset: false
-    readonly property var groups: ["all", "files", "navigation", "tabs", "view", "selection", "app", "video", "photos"]
+    readonly property var groups: ["all", "files", "navigation", "tabs", "view", "selection", "terminal", "app", "video", "photos"]
     readonly property var groupLabels: turkish
-        ? ["Tüm eylemler", "Dosya işlemleri", "Gezinme ve arama", "Sekmeler", "Görünüm", "Seçim", "Uygulama", "Video oynatıcı", "Görsel görüntüleyici"]
-        : ["All actions", "File operations", "Navigation & search", "Tabs", "View", "Selection", "Application", "Video player", "Photo viewer"]
+        ? ["Tüm eylemler", "Dosya işlemleri", "Gezinme ve arama", "Sekmeler", "Görünüm", "Seçim", "Terminal", "Uygulama", "Video oynatıcı", "Görsel görüntüleyici"]
+        : ["All actions", "File operations", "Navigation & search", "Tabs", "View", "Selection", "Terminal", "Application", "Video player", "Photo viewer"]
     readonly property var filteredActions: {
         const query = searchField.text.trim().toLocaleLowerCase()
         const bindings = KeyboardShortcuts.bindings
@@ -274,6 +274,8 @@ GModalPopup {
                                     ? (dialog.turkish ? "Video oynatıcı açıkken çalışır." : "Works while the video player is open.")
                                     : dialog.selectedAction.scope === "photo"
                                     ? (dialog.turkish ? "Görsel görüntüleyici açıkken çalışır." : "Works while the photo viewer is open.")
+                                    : dialog.selectedAction.scope === "terminal"
+                                    ? (dialog.turkish ? "Gömülü terminal odaktayken çalışır; diğer tuşlar kabuğa gider." : "Works while the embedded terminal has focus; other keys go to the shell.")
                                     : (dialog.turkish ? "Dosya listesinde çalışır. Metin girişlerine müdahale etmez." : "Works in the file browser without interrupting text entry.")
                                 baseColor: AppTheme.textMuted; basePixelSize: 11; wrapMode: Text.WordWrap
                             }

@@ -654,6 +654,62 @@ os.execv(real,[real]+args)
         QCOMPARE(head(f.local), before);
         QVERIFY(command(f.local, {"tag", "-l", "v1.6.0"}).trimmed().isEmpty());
     }
+    void outgoingReviewListsFilesAndUndoKeepsChanges() {
+        Fixture f; const auto initial = head(f.local);
+        writeFile(f.local + "/one.txt", "modified\n"); writeFile(f.local + "/three.txt", "new\n");
+        command(f.local, {"rm", "-q", "two.txt"}); command(f.local, {"add", "."}); command(f.local, {"commit", "-qm", "feat: review me\n\nBody line"});
+        writeFile(f.local + "/one.txt", "second\n"); command(f.local, {"commit", "-qam", "fix: second"});
+        const auto tip = head(f.local), remote = head(f.remote);
+        GitOperations api; api.setContext(f.local);
+        QTRY_VERIFY_WITH_TIMEOUT(api.available() && !api.loading(), 10000);
+        QCOMPARE(api.info().value("unpushed").toInt(), 2); QVERIFY(api.info().value("unpushedKnown").toBool());
+        api.loadOutgoing(); QTRY_VERIFY_WITH_TIMEOUT(!api.loading() && !api.outgoing().isEmpty(), 10000);
+        const auto commits = api.outgoing().value("commits").toList();
+        QCOMPARE(commits.size(), 2); QVERIFY(api.outgoing().value("available").toBool());
+        QCOMPARE(api.outgoing().value("head").toString(), tip); QCOMPARE(api.outgoing().value("base").toString(), QString("origin/main"));
+        QCOMPARE(commits.at(0).toMap().value("subject").toString(), QString("fix: second"));
+        const auto first = commits.at(1).toMap();
+        QCOMPARE(first.value("message").toString(), QString("feat: review me\n\nBody line"));
+        QMap<QString, QString> statuses;
+        for (const auto& file : first.value("files").toList()) statuses.insert(file.toMap().value("path").toString(), file.toMap().value("status").toString());
+        QCOMPARE(statuses.value("one.txt"), QString("modified")); QCOMPARE(statuses.value("two.txt"), QString("deleted")); QCOMPARE(statuses.value("three.txt"), QString("added"));
+
+        QSignalSpy done(&api, &GitOperations::operationFinished);
+        api.push(QString(40, '0')); QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 15000);
+        QVERIFY(!done.last().at(1).toBool()); QCOMPARE(head(f.remote), remote);
+        done.clear(); api.undoCommits(first.value("hash").toString(), QString(40, '0')); QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 15000);
+        QVERIFY(!done.last().at(1).toBool()); QCOMPARE(head(f.local), tip);
+        QTRY_VERIFY_WITH_TIMEOUT(!api.loading() && !api.busy(), 10000);
+        done.clear(); api.undoCommits(initial, tip); QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 15000);
+        QVERIFY(!done.last().at(1).toBool()); QCOMPARE(head(f.local), tip); // Pushed history is never undone.
+        QTRY_VERIFY_WITH_TIMEOUT(!api.loading() && !api.busy(), 10000);
+
+        done.clear(); api.undoCommits(first.value("hash").toString(), tip); QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 15000);
+        QVERIFY2(done.last().at(1).toBool(), qPrintable(done.last().at(2).toString()));
+        QCOMPARE(head(f.local), initial); QCOMPARE(head(f.remote), remote);
+        QCOMPARE(readFile(f.local + "/one.txt"), QByteArray("second\n")); QVERIFY(!QFile::exists(f.local + "/two.txt"));
+        const auto staged = QString::fromUtf8(command(f.local, {"diff", "--cached", "--name-status"}));
+        QVERIFY(staged.contains("M\tone.txt")); QVERIFY(staged.contains("D\ttwo.txt")); QVERIFY(staged.contains("A\tthree.txt"));
+        QTRY_VERIFY_WITH_TIMEOUT(!api.loading() && api.info().value("unpushed").toInt() == 0, 10000);
+
+        command(f.local, {"commit", "-qm", "feat: recommitted"}); const auto again = head(f.local);
+        api.refresh(); QTRY_VERIFY_WITH_TIMEOUT(!api.loading() && api.info().value("unpushed").toInt() == 1, 10000);
+        done.clear(); api.push(again); QTRY_COMPARE_WITH_TIMEOUT(done.size(), 1, 15000);
+        QVERIFY2(done.last().at(1).toBool(), qPrintable(done.last().at(2).toString())); QCOMPARE(head(f.remote), again);
+    }
+    void branchWithoutUpstreamComparesWithAllRemotes() {
+        Fixture f; command(f.local, {"switch", "-qc", "feature"}); f.localCommit("one.txt", "feature\n");
+        GitOperations api; api.setContext(f.local);
+        QTRY_VERIFY_WITH_TIMEOUT(api.available() && !api.loading(), 10000);
+        QVERIFY(api.info().value("upstream").toString().isEmpty());
+        QCOMPARE(api.info().value("unpushed").toInt(), 1);
+        api.loadOutgoing(); QTRY_VERIFY_WITH_TIMEOUT(!api.loading() && !api.outgoing().isEmpty(), 10000);
+        QCOMPARE(api.outgoing().value("commits").toList().size(), 1); QCOMPARE(api.outgoing().value("base").toString(), QString("remotes"));
+        Fixture lonely; command(lonely.local, {"remote", "remove", "origin"});
+        GitOperations local; local.setContext(lonely.local);
+        QTRY_VERIFY_WITH_TIMEOUT(local.available() && !local.loading(), 10000);
+        QVERIFY(!local.info().value("unpushedKnown").toBool());
+    }
 
 };
 QTEST_GUILESS_MAIN(GitOperationsTests)

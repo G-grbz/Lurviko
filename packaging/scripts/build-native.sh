@@ -11,8 +11,12 @@ output="${2:-${repo}/dist}"
 mkdir -p "$output"
 output="$(cd "$output" && pwd)"
 work="${LURVIKO_PACKAGING_WORK:-${repo}/build-package-${kind}}"
+# The embedded terminal engine (libghostty-vt) is compiled from source with a
+# pinned Zig toolchain; Zig is only needed here, never by the package.
+zig="$(bash "$repo/packaging/scripts/fetch-zig.sh")"
 # Avoid modifying or reusing the developer build directory.
 cmake -S "$repo" -B "$work" -G Ninja \
+  -DLURVIKO_EMBEDDED_TERMINAL=ON -DZIG_EXECUTABLE="$zig" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
   -DLURVIKO_PACKAGED_BUILD=ON \
   -DLURVIKO_INSTALL_SYSTEM_FILEMANAGER1=OFF \

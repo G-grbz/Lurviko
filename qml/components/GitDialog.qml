@@ -14,6 +14,16 @@ GModalPopup {
     property var selected: ({})
     property string resultMessage: ""
     property bool resultSuccess: true
+    // Outgoing review: newest commit first. Undo removes the selected commit
+    // and every newer one, so the selection is also the undo boundary.
+    property int outgoingIndex: 0
+    property bool undoConfirm: false
+    readonly property var outgoing: controller ? controller.outgoing : ({})
+    readonly property var outgoingCommits: outgoing.commits || []
+    readonly property var outgoingSelected: outgoingIndex >= 0 && outgoingIndex < outgoingCommits.length ? outgoingCommits[outgoingIndex] : null
+    readonly property int unpushedCount: info.unpushedKnown ? Number(info.unpushed || 0) : 0
+    readonly property bool canReviewPush: !!outgoing.available && !!info.upstream && outgoingCommits.length > 0
+                                          && !(info.countsKnown && info.behind > 0)
     readonly property bool tr: lang && lang.language === "tr"
     readonly property var info: controller ? controller.info : ({})
     readonly property var tagInfo: controller ? controller.tagInfo : ({})
@@ -43,6 +53,36 @@ GModalPopup {
     }
     function resultIcon(kind) {
         return kind === "success" ? "✓" : kind === "error" ? "✕" : kind === "warning" ? "!" : "ⓘ"
+    }
+    function fileStatusColor(status) {
+        return status === "added" || status === "copied" ? AppTheme.success : status === "deleted" ? AppTheme.danger
+                : status === "renamed" ? AppTheme.warning : AppTheme.accent
+    }
+    function fileStatusLetter(status) {
+        return status === "added" ? "A" : status === "deleted" ? "D" : status === "renamed" ? "R" : status === "copied" ? "C" : "M"
+    }
+    function fileStatusName(status) {
+        const names = tr ? { added: "Yeni", deleted: "Silindi", renamed: "Taşındı", copied: "Kopyalandı", modified: "Değişti" }
+                         : { added: "Added", deleted: "Deleted", renamed: "Renamed", copied: "Copied", modified: "Modified" }
+        return names[status] || status
+    }
+    function countsText(counts) {
+        if (!counts) return ""
+        let parts = []
+        if (counts.added) parts.push("+" + counts.added)
+        if (counts.modified) parts.push("~" + counts.modified)
+        if (counts.renamed) parts.push("→" + counts.renamed)
+        if (counts.deleted) parts.push("−" + counts.deleted)
+        return parts.join("  ")
+    }
+    function formatDate(value) {
+        const date = new Date(value)
+        return isNaN(date.getTime()) ? String(value || "") : Qt.formatDateTime(date, "dd.MM.yyyy HH:mm")
+    }
+    function undoLabel() {
+        const count = outgoingIndex + 1
+        if (count <= 1) return tr ? "Son commit'i geri al…" : "Undo last commit…"
+        return tr ? "Son " + count + " commit'i geri al…" : "Undo last " + count + " commits…"
     }
     function patchFileName() {
         // Prefer the remote repository's name (…/owner/Lurviko → lurviko) over
@@ -104,16 +144,20 @@ GModalPopup {
         patchStage.checked = false
         patchThreeWay.checked = false
         if (controller) controller.clearPatchPreview()
-        changeMode(action === "commit" || action === "history" || action === "diff" ? action : "info")
+        // Push never starts directly: it opens the review of outgoing commits.
+        changeMode(action === "push" ? "outgoing"
+                   : action === "commit" || action === "history" || action === "diff" || action === "outgoing" ? action : "info")
         open()
         if (action === "sync") source.synchronize()
-        else if (action === "push") source.push()
         else if (action === "pull") source.pull()
         else if (action === "fetch") source.fetch()
     }
     function changeMode(value) {
         mode = value
+        undoConfirm = false
+        if (value === "outgoing") outgoingIndex = 0
         if (!controller) return
+        if (value === "outgoing") controller.loadOutgoing()
         if (value === "commit" || value === "info") controller.loadChanges()
         else if (value === "history") controller.loadHistory()
         else if (value === "diff" || value === "compare") controller.loadDiff(value === "compare")
@@ -156,6 +200,9 @@ GModalPopup {
                 dialog.selected = ({})
             }
             if (operation === "upstream" && success) dialog.mode = "info"
+            if (operation === "push" && success && dialog.mode === "outgoing") dialog.mode = "info"
+            if (operation === "undo-commit") { dialog.undoConfirm = false; dialog.outgoingIndex = 0 }
+            if (dialog.visible && dialog.mode === "outgoing") dialog.controller.loadOutgoing()
             if (operation === "create-tag" || operation === "push-tag" || operation === "commit" && success && tagAfter.checked)
                 dialog.controller.loadTags()
             if (dialog.visible && dialog.mode === "info") dialog.controller.loadChanges()
@@ -175,6 +222,7 @@ GModalPopup {
                     : dialog.mode === "upstream" ? (dialog.tr ? "Upstream seç" : "Choose upstream")
                     : dialog.mode === "tags" ? (dialog.tr ? "Sürüm etiketleri" : "Version tags")
                     : dialog.mode === "apply" ? (dialog.tr ? "Patch uygula" : "Apply patch")
+                    : dialog.mode === "outgoing" ? (dialog.tr ? "Gönderilmemiş commit'ler" : "Unpushed commits")
                     : (dialog.tr ? "Git deposu" : "Git repository")
                 basePixelSize: 18; baseBold: true; baseColor: AppTheme.text
             }
@@ -273,6 +321,31 @@ GModalPopup {
                 text: dialog.tr ? "Uzak bilgiler yalnızca Fetch ile yenilenir. Ayrışmış geçmiş otomatik birleştirilmez." : "Remote information updates only after Fetch. Diverged histories are never merged automatically."
                 wrapMode: Text.Wrap; basePixelSize: 11; baseColor: AppTheme.textMuted
             }
+            Rectangle {
+                objectName: "gitUnpushedBanner"
+                Layout.fillWidth: true
+                visible: dialog.unpushedCount > 0
+                implicitHeight: unpushedRow.implicitHeight + 16
+                radius: 10
+                color: AppTheme.tint(AppTheme.warning, AppTheme.dark ? 0.15 : 0.09)
+                border.color: AppTheme.tint(AppTheme.warning, 0.45)
+                RowLayout {
+                    id: unpushedRow
+                    anchors.fill: parent; anchors.margins: 8; spacing: 8
+                    GText {
+                        Layout.fillWidth: true
+                        text: dialog.tr ? dialog.unpushedCount + " commit henüz uzak depoya gönderilmedi. İnceleyip gönderebilir veya geri alabilirsin."
+                                        : dialog.unpushedCount + " commit(s) not pushed yet. Review them to push or undo."
+                        wrapMode: Text.Wrap; basePixelSize: 12; baseColor: AppTheme.warning
+                    }
+                    GModalButton {
+                        objectName: "gitReviewUnpushed"
+                        text: dialog.tr ? "İncele (" + dialog.unpushedCount + ")" : "Review (" + dialog.unpushedCount + ")"
+                        enabled: !dialog.working
+                        onClicked: dialog.changeMode("outgoing")
+                    }
+                }
+            }
             Flow {
                 Layout.fillWidth: true
                 spacing: 6
@@ -280,7 +353,7 @@ GModalPopup {
                 GModalButton { text: dialog.tr ? "Commit oluştur…" : "Create commit…"; enabled: !dialog.working; onClicked: dialog.changeMode("commit") }
                 GModalButton { text: "Fetch"; enabled: !dialog.working; onClicked: dialog.controller.fetch() }
                 GModalButton { text: "Pull"; enabled: !dialog.working; onClicked: dialog.controller.pull() }
-                GModalButton { text: "Push"; enabled: !dialog.working; onClicked: dialog.controller.push() }
+                GModalButton { objectName: "gitPushReview"; text: "Push…"; enabled: !dialog.working; onClicked: dialog.changeMode("outgoing") }
                 GModalButton { text: dialog.tr ? "Karşılaştır" : "Compare"; enabled: !dialog.working && !!dialog.info.upstream; onClicked: dialog.changeMode("compare") }
                 GModalButton { text: dialog.tr ? "Upstream seç…" : "Choose upstream…"; enabled: !dialog.working && !dialog.info.detached && !dialog.info.unborn; onClicked: dialog.changeMode("upstream") }
                 GModalButton { text: dialog.tr ? "Değişiklikler" : "Changes"; enabled: !dialog.working; onClicked: dialog.changeMode("diff") }
@@ -341,6 +414,158 @@ GModalPopup {
                 }
             }
             GText { anchors.centerIn: parent; visible: changeList.count === 0 && dialog.controller !== null && !dialog.controller.loading; text: dialog.tr ? "Gösterilecek değişiklik yok" : "No changes to show"; baseColor: AppTheme.textMuted; basePixelSize: 12 }
+        }
+        ColumnLayout {
+            objectName: "gitOutgoingView"
+            Layout.fillWidth: true; Layout.fillHeight: true
+            visible: dialog.mode === "outgoing"
+            spacing: 8
+            GText {
+                Layout.fillWidth: true
+                text: !dialog.controller || dialog.controller.loading && !dialog.outgoing.head ? ""
+                    : !dialog.outgoing.available ? (dialog.tr ? "Karşılaştırılacak uzak dal yok; gönderilmemiş commit'ler belirlenemiyor." : "No remote branch to compare with; unpushed commits cannot be determined.")
+                    : dialog.outgoingCommits.length === 0 ? (dialog.tr ? "✓ Gönderilmemiş commit yok." : "✓ No unpushed commits.")
+                    : (dialog.tr ? dialog.outgoingCommits.length + (dialog.outgoing.truncated ? "+" : "") + " commit → " + dialog.outgoing.base
+                                 : dialog.outgoingCommits.length + (dialog.outgoing.truncated ? "+" : "") + " commit(s) → " + dialog.outgoing.base)
+                textFormat: Text.PlainText; wrapMode: Text.Wrap; basePixelSize: 12; baseBold: true
+                baseColor: dialog.outgoingCommits.length === 0 ? AppTheme.success : AppTheme.text
+            }
+            GText {
+                Layout.fillWidth: true
+                visible: dialog.outgoingCommits.length > 0 && (!dialog.info.upstream || (dialog.info.countsKnown && dialog.info.behind > 0) || !!dialog.outgoing.truncated)
+                text: !dialog.info.upstream ? (dialog.tr ? "Upstream tanımlı değil; Push için önce Upstream seç. Geri alma yine kullanılabilir." : "No upstream configured; choose one before pushing. Undo is still available.")
+                    : dialog.info.behind > 0 ? (dialog.tr ? "Uzak dalda " + dialog.info.behind + " yeni commit var. Önce Pull veya eşitleme yap; Push reddedilir." : "The remote branch has " + dialog.info.behind + " new commit(s). Pull or synchronize first; Push would be rejected.")
+                    : (dialog.tr ? "Yalnızca en yeni 100 commit gösteriliyor; Push hepsini gönderir." : "Only the newest 100 commits are shown; Push sends all of them.")
+                wrapMode: Text.Wrap; basePixelSize: 11; baseColor: AppTheme.warning
+            }
+            RowLayout {
+                Layout.fillWidth: true; Layout.fillHeight: true
+                visible: dialog.outgoingCommits.length > 0
+                spacing: 8
+                ListView {
+                    id: outgoingList
+                    objectName: "gitOutgoingList"
+                    // fillWidth splits the row 2:3 by preferred widths without a parent-width binding loop.
+                    Layout.fillWidth: true; Layout.preferredWidth: 2
+                    Layout.fillHeight: true
+                    clip: true; spacing: 3; model: dialog.outgoingCommits
+                    ScrollBar.vertical: ScrollBar {}
+                    delegate: Rectangle {
+                        id: outgoingRow
+                        required property var modelData
+                        required property int index
+                        readonly property bool current: index === dialog.outgoingIndex
+                        readonly property bool removing: dialog.undoConfirm && index <= dialog.outgoingIndex
+                        width: outgoingList.width; height: outgoingColumn.implicitHeight + 14; radius: 8
+                        color: removing ? AppTheme.tint(AppTheme.danger, AppTheme.dark ? 0.18 : 0.10)
+                             : current ? AppTheme.accentSoft : AppTheme.surfaceRaised
+                        border.color: current ? (removing ? AppTheme.danger : AppTheme.accent) : "transparent"
+                        ColumnLayout {
+                            id: outgoingColumn
+                            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 7; spacing: 2
+                            GText { Layout.fillWidth: true; text: outgoingRow.modelData.subject; textFormat: Text.PlainText; elide: Text.ElideRight; basePixelSize: 12; baseColor: dialog.historySubjectColor(outgoingRow.modelData.subject) }
+                            RowLayout {
+                                Layout.fillWidth: true; spacing: 6
+                                GText { text: outgoingRow.modelData.shortHash; font.family: "monospace"; basePixelSize: 10; baseColor: AppTheme.textMuted }
+                                GText { Layout.fillWidth: true; text: dialog.formatDate(outgoingRow.modelData.date); elide: Text.ElideRight; basePixelSize: 10; baseColor: AppTheme.textMuted }
+                                GText { text: dialog.countsText(outgoingRow.modelData.counts); basePixelSize: 10; baseColor: AppTheme.textMuted }
+                            }
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            enabled: !dialog.working
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: { dialog.outgoingIndex = outgoingRow.index; dialog.undoConfirm = false }
+                        }
+                    }
+                }
+                ScrollView {
+                    id: outgoingDetail
+                    objectName: "gitOutgoingDetail"
+                    Layout.fillWidth: true; Layout.preferredWidth: 3; Layout.fillHeight: true
+                    clip: true
+                    contentWidth: availableWidth
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    background: Rectangle { color: AppTheme.surfaceRaised; radius: 9 }
+                    ColumnLayout {
+                        width: outgoingDetail.availableWidth
+                        spacing: 6
+                        Item { implicitHeight: 2 }
+                        TextEdit {
+                            objectName: "gitOutgoingMessage"
+                            Layout.fillWidth: true; Layout.leftMargin: 10; Layout.rightMargin: 10
+                            text: dialog.outgoingSelected ? dialog.outgoingSelected.message : ""
+                            textFormat: TextEdit.PlainText; readOnly: true; selectByMouse: true; wrapMode: TextEdit.Wrap
+                            color: AppTheme.text; selectionColor: AppTheme.accent; selectedTextColor: AppTheme.highlightedText
+                            font.family: AppTheme.typographyFamily("body"); font.pixelSize: AppTheme.typographySize("body", 13); font.bold: false
+                        }
+                        GText {
+                            Layout.fillWidth: true; Layout.leftMargin: 10; Layout.rightMargin: 10
+                            text: !dialog.outgoingSelected ? "" : dialog.outgoingSelected.hash + "\n" + dialog.outgoingSelected.author + " · " + dialog.formatDate(dialog.outgoingSelected.date)
+                                + (dialog.outgoingSelected.merge ? (dialog.tr ? " · Merge commit (ilk ebeveyne göre)" : " · Merge commit (vs. first parent)") : "")
+                                + ((dialog.outgoingSelected.tags || []).length ? "\nTag: " + dialog.outgoingSelected.tags.join(", ") : "")
+                            textFormat: Text.PlainText; wrapMode: Text.WrapAnywhere; basePixelSize: 10; baseColor: AppTheme.textMuted
+                        }
+                        Rectangle { Layout.fillWidth: true; Layout.leftMargin: 10; Layout.rightMargin: 10; implicitHeight: 1; color: AppTheme.border }
+                        GText {
+                            Layout.fillWidth: true; Layout.leftMargin: 10; Layout.rightMargin: 10
+                            text: !dialog.outgoingSelected ? "" : (dialog.tr ? "Dosyalar: " : "Files: ") + dialog.countsText(dialog.outgoingSelected.counts)
+                                + (dialog.outgoingSelected.filesTruncated ? (dialog.tr ? " (ilk 2000 gösteriliyor)" : " (first 2000 shown)") : "")
+                            basePixelSize: 11; baseBold: true; baseColor: AppTheme.text
+                        }
+                        Repeater {
+                            model: dialog.outgoingSelected ? dialog.outgoingSelected.files : []
+                            delegate: RowLayout {
+                                required property var modelData
+                                Layout.fillWidth: true; Layout.leftMargin: 10; Layout.rightMargin: 10
+                                spacing: 8
+                                Rectangle {
+                                    implicitWidth: 20; implicitHeight: 18; radius: 5
+                                    color: AppTheme.tint(dialog.fileStatusColor(modelData.status), AppTheme.dark ? 0.22 : 0.14)
+                                    GText { anchors.centerIn: parent; text: dialog.fileStatusLetter(modelData.status); baseBold: true; basePixelSize: 10; baseColor: dialog.fileStatusColor(modelData.status) }
+                                    ToolTip.visible: statusHover.hovered; ToolTip.text: dialog.fileStatusName(modelData.status)
+                                    HoverHandler { id: statusHover }
+                                }
+                                GText {
+                                    Layout.fillWidth: true
+                                    text: (modelData.oldPath ? modelData.oldPath + " → " : "") + modelData.path
+                                    textFormat: Text.PlainText; elide: Text.ElideMiddle; basePixelSize: 11
+                                    baseColor: modelData.status === "deleted" ? AppTheme.textMuted : AppTheme.text
+                                    font.strikeout: modelData.status === "deleted"
+                                }
+                            }
+                        }
+                        Item { implicitHeight: 6 }
+                    }
+                }
+            }
+            Rectangle {
+                objectName: "gitUndoConfirm"
+                Layout.fillWidth: true
+                visible: dialog.undoConfirm && dialog.outgoingSelected !== null
+                implicitHeight: undoConfirmRow.implicitHeight + 16
+                radius: 10
+                color: AppTheme.tint(AppTheme.danger, AppTheme.dark ? 0.15 : 0.08)
+                border.color: AppTheme.tint(AppTheme.danger, 0.5)
+                RowLayout {
+                    id: undoConfirmRow
+                    anchors.fill: parent; anchors.margins: 8; spacing: 8
+                    GText {
+                        Layout.fillWidth: true
+                        text: dialog.tr ? "İşaretli " + (dialog.outgoingIndex + 1) + " commit daldan kaldırılacak. Dosyalardaki değişiklikler silinmez; stage edilmiş olarak kalır ve yeniden commit edebilirsin."
+                                        : "The " + (dialog.outgoingIndex + 1) + " marked commit(s) will be removed from the branch. File changes are not lost; they stay staged so you can commit again."
+                        wrapMode: Text.Wrap; basePixelSize: 12; baseColor: AppTheme.danger
+                    }
+                    GModalButton { text: dialog.tr ? "Vazgeç" : "Cancel"; enabled: !dialog.working; onClicked: dialog.undoConfirm = false }
+                    GModalButton {
+                        objectName: "gitUndoConfirmButton"
+                        danger: true
+                        text: dialog.tr ? "Evet, geri al" : "Yes, undo"
+                        enabled: !dialog.working && dialog.controller !== null && !dialog.controller.loading
+                        onClicked: { dialog.resultMessage = ""; dialog.controller.undoCommits(dialog.outgoingSelected.hash, dialog.outgoing.head) }
+                    }
+                }
+            }
         }
         ListView {
             id: historyList
@@ -594,6 +819,22 @@ GModalPopup {
                 text: dialog.tr ? "Patch'i uygula" : "Apply patch"
                 enabled: !dialog.working && dialog.controller !== null && dialog.controller.available && dialog.patchUrl().length > 0
                 onClicked: { dialog.resultMessage = ""; dialog.controller.applyPatch(dialog.patchUrl(), patchStage.checked, patchThreeWay.checked) }
+            }
+            GModalButton {
+                objectName: "gitUndoCommit"
+                visible: dialog.mode === "outgoing" && dialog.outgoingCommits.length > 0
+                danger: true
+                text: dialog.undoLabel()
+                enabled: !dialog.working && !dialog.undoConfirm && dialog.controller !== null && !dialog.controller.loading
+                    && dialog.outgoingSelected !== null && !dialog.outgoingSelected.root
+                onClicked: dialog.undoConfirm = true
+            }
+            GModalButton {
+                objectName: "gitConfirmPush"
+                visible: dialog.mode === "outgoing"; primary: true
+                text: dialog.tr ? "Onayla ve gönder" : "Confirm and push"
+                enabled: !dialog.working && !dialog.undoConfirm && dialog.controller !== null && !dialog.controller.loading && dialog.canReviewPush
+                onClicked: { dialog.resultMessage = ""; dialog.controller.push(dialog.outgoing.head) }
             }
             GModalButton { text: dialog.tr ? "İptal et" : "Cancel operation"; visible: dialog.working; onClicked: dialog.controller.cancel() }
             GModalButton { text: dialog.tr ? "Yenile" : "Refresh"; enabled: !dialog.working && dialog.controller !== null && !dialog.controller.loading; onClicked: { dialog.resultMessage = ""; dialog.controller.refresh(); dialog.changeMode(dialog.mode) } }

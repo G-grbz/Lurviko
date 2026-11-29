@@ -50,6 +50,7 @@ ApplicationWindow {
     property string lastExternalRevealKey: ""
     property double lastExternalRevealTime: 0
     property bool tabCloseApproved: false
+    property bool terminalCloseApproved: false
 
     Settings {
         id: windowSettings
@@ -476,7 +477,18 @@ ApplicationWindow {
             if (!closeTabsPopup.visible) closeTabsPopup.open()
             return
         }
+        // Quitting ends every shell of the embedded terminal.
+        if (!terminalCloseApproved && appTerminalDock.prefs.confirmClose) {
+            const programs = appTerminalDock.foregroundPrograms()
+            if (programs.length) {
+                close.accepted = false
+                closeTerminalsPopup.programs = programs
+                if (!closeTerminalsPopup.visible) closeTerminalsPopup.open()
+                return
+            }
+        }
         tabCloseApproved = false
+        terminalCloseApproved = false
         BrowserSession.save(current && typeof current.sessionSnapshot === "function"
             ? current.sessionSnapshot() : null)
         // Persist the stable mode before Plasma/Qt starts hiding the window.
@@ -504,6 +516,13 @@ ApplicationWindow {
         }
         close.accepted = true
         Qt.callLater(function() { Qt.quit() })
+    }
+
+    function resolveTerminalClose(accepted) {
+        // Approve first: closing the popup clears an unapproved tab choice.
+        if (accepted) terminalCloseApproved = true
+        closeTerminalsPopup.close()
+        if (accepted) root.close()
     }
 
     function resolveTabClose(accepted) {
@@ -575,6 +594,82 @@ ApplicationWindow {
                 }
             }
         }
+    }
+
+    GModalPopup {
+        id: closeTerminalsPopup
+        objectName: "closeTerminalsPopup"
+        property var programs: []
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(460, root.width - 48)
+        height: closeTerminalsContent.implicitHeight + topPadding + bottomPadding
+        closePolicy: Popup.CloseOnEscape
+        onClosed: if (!root.terminalCloseApproved) root.tabCloseApproved = false
+        background: GModalSurface { sourceItem: mainShell }
+        contentItem: ColumnLayout {
+            id: closeTerminalsContent
+            spacing: 14
+            GText {
+                Layout.fillWidth: true
+                text: lang.language === "tr" ? "Terminalde çalışan iş var" : "A program is running in the terminal"
+                typographyRole: "subtitle"
+                basePixelSize: 18
+                baseBold: true
+                baseColor: AppTheme.text
+                wrapMode: Text.WordWrap
+            }
+            GText {
+                Layout.fillWidth: true
+                text: lang.language === "tr"
+                    ? "\"" + closeTerminalsPopup.programs.join(", ") + "\" hâlâ çalışıyor. Lurviko kapatılırsa sonlandırılacak. Yine de kapatılsın mı?"
+                    : "\"" + closeTerminalsPopup.programs.join(", ") + "\" is still running and will be stopped if Lurviko quits. Quit anyway?"
+                basePixelSize: 13
+                baseColor: AppTheme.textMuted
+                wrapMode: Text.WordWrap
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                spacing: 8
+                GModalButton {
+                    objectName: "closeTerminalsNoButton"
+                    text: lang.t("confirm_no")
+                    onClicked: root.resolveTerminalClose(false)
+                }
+                GModalButton {
+                    objectName: "closeTerminalsYesButton"
+                    text: lang.language === "tr" ? "Kapat" : "Quit"
+                    primary: true
+                    onClicked: root.resolveTerminalClose(true)
+                }
+            }
+        }
+    }
+
+    // Shells live here so they outlive the browser page (Discover destroys it).
+    TerminalDock {
+        id: appTerminalDock
+        objectName: "terminalDock"
+        lang: root.appLang
+    }
+
+    // The terminal badge: back to the files, with the panel open.
+    function restoreTerminal() {
+        const page = stack.currentItem
+        if (root.browsingFiles && typeof page.showTerminalPanel === "function") {
+            page.showTerminalPanel()
+            return
+        }
+        const term = appTerminalDock.panel ? appTerminalDock.panel.activeTerminal : null
+        const directory = term ? (term.currentDirectory || term.initialDirectory) : ""
+        const target = directory.length ? directory : root.homeForwardLocation
+        if (!target.length) return
+        root.browse(target)
+        Qt.callLater(function() {
+            const browser = stack.currentItem
+            if (browser && typeof browser.showTerminalPanel === "function")
+                browser.showTerminalPanel()
+        })
     }
 
     function pushBrowser(location) {
@@ -1325,6 +1420,27 @@ ApplicationWindow {
         }
     }
 
+    // Discover and the vault show the minimized terminal next to the job badge.
+    GToolButton {
+        id: terminalCompactBadge
+        objectName: "terminalCompactBadge"
+        z: 30001
+        anchors.right: unifiedOperationCompactBadge.visible ? unifiedOperationCompactBadge.left : parent.right
+        anchors.bottom: parent.bottom
+        anchors.rightMargin: unifiedOperationCompactBadge.visible ? 6 : 26
+        anchors.bottomMargin: 16
+        visible: appTerminalDock.busy && !root.browsingFiles
+        implicitWidth: Math.max(48, implicitContentWidth + leftPadding + rightPadding); implicitHeight: 24
+        leftPadding: 6; rightPadding: 6; topPadding: 2; bottomPadding: 2
+        text: appTerminalDock.runningPrograms.join(", ")
+        basePixelSize: 10
+        icon.width: 13; icon.height: 13
+        icon.source: AppTheme.icon("menu-terminal.svg")
+        primary: true
+        onClicked: root.restoreTerminal()
+        GToolTip { text: lang.language === "tr" ? "Terminali göster" : "Show the terminal" }
+    }
+
     Component {
         id: homeComponent
         HomePage {
@@ -1403,6 +1519,7 @@ ApplicationWindow {
         BrowsePage {
             headerHost: browserChromeHost
             operationPresentation: unifiedOperationPresentation
+            terminalDock: appTerminalDock
             initialLocation: root.homeForwardLocation
             privateVault: root.appPrivateVault
             lang: root.appLang

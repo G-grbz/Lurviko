@@ -11,6 +11,7 @@ python3 tests/test-source-uninstall.py
 python3 tests/run-security-tests.py
 python3 tests/run-memory-tests.py
 python3 tests/run-history-tests.py
+python3 tests/run-terminal-tests.py
 python3 tests/run-index-tests.py
 python3 tests/run-directory-size-tests.py
 python3 tests/run-category-selection-tests.py

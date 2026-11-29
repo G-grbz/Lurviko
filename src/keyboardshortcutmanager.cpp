@@ -58,6 +58,25 @@ KeyboardShortcutManager::KeyboardShortcutManager(QObject *parent) : QObject(pare
     add("show_target", "navigation", "Show link target", "Bağlantı hedefini göster");
     add("containing_folder", "navigation", "Open containing folder", "Öğenin yolunu aç");
     add("terminal", "navigation", "Open terminal here", "Burada terminal aç", {"Shift+F4"});
+    add("terminal_panel", "navigation", "Show / hide terminal panel", "Terminal panelini göster / gizle", {"F4"});
+    // Active while the embedded terminal has the keyboard (scope "terminal").
+    add("terminal_copy", "terminal", "Copy selection", "Seçimi kopyala", {"Ctrl+Shift+C"}, "terminal");
+    add("terminal_paste", "terminal", "Paste", "Yapıştır", {"Ctrl+Shift+V"}, "terminal");
+    add("terminal_select_all", "terminal", "Select all", "Tümünü seç", {"Ctrl+Shift+A"}, "terminal");
+    add("terminal_search", "terminal", "Find in terminal", "Terminalde ara", {"Ctrl+Shift+F"}, "terminal");
+    add("terminal_new_tab", "terminal", "New terminal tab", "Yeni terminal sekmesi", {"Ctrl+Shift+T"}, "terminal");
+    add("terminal_close", "terminal", "Close terminal", "Terminali kapat", {"Ctrl+Shift+W"}, "terminal");
+    add("terminal_next_tab", "terminal", "Next terminal tab", "Sonraki terminal sekmesi", {"Ctrl+PgDown"}, "terminal");
+    add("terminal_previous_tab", "terminal", "Previous terminal tab", "Önceki terminal sekmesi", {"Ctrl+PgUp"}, "terminal");
+    add("terminal_split_right", "terminal", "Split side by side", "Yan yana böl", {"Ctrl+Shift+E"}, "terminal");
+    add("terminal_split_down", "terminal", "Split top and bottom", "Alt alta böl", {"Ctrl+Shift+O"}, "terminal");
+    add("terminal_focus_next", "terminal", "Next split", "Sonraki bölme", {"Alt+Shift+Right"}, "terminal");
+    add("terminal_focus_previous", "terminal", "Previous split", "Önceki bölme", {"Alt+Shift+Left"}, "terminal");
+    add("terminal_zoom_in", "terminal", "Larger text", "Yazıyı büyüt", {"Ctrl++", "Ctrl+="}, "terminal");
+    add("terminal_zoom_out", "terminal", "Smaller text", "Yazıyı küçült", {"Ctrl+-"}, "terminal");
+    add("terminal_zoom_reset", "terminal", "Reset text size", "Yazı boyutunu sıfırla", {"Ctrl+0"}, "terminal");
+    add("terminal_clear", "terminal", "Clear scrollback", "Kaydırma geçmişini temizle", {"Ctrl+Shift+K"}, "terminal");
+    add("terminal_external", "terminal", "Open in external terminal", "Harici terminalde aç", {"Ctrl+Shift+X"}, "terminal");
     add("refresh", "navigation", "Refresh", "Yenile", {"F5", "Ctrl+R"});
     add("find", "navigation", "Find in current location", "Bu konumda ara", standard(QKeySequence::Find));
     add("kfind", "navigation", "Open KFind here", "Burada KFind aç", {"Ctrl+Shift+F"});

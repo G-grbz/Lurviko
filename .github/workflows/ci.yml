@@ -39,7 +39,8 @@ jobs:
         run: |
           useradd -m tester
           chown -R tester "$GITHUB_WORKSPACE"
-          su tester -c "cd '$GITHUB_WORKSPACE' && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+          su tester -c "cd '$GITHUB_WORKSPACE' && bash packaging/scripts/fetch-zig.sh \
+            && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLURVIKO_EMBEDDED_TERMINAL=ON \
             && cmake --build build --parallel 4 \
             && LURVIKO_TEST_BUILD_DIR=\"\$PWD/build\" bash .github/scripts/run-qt68-tests.sh"
 
@@ -60,7 +61,7 @@ jobs:
       - name: Install build and test dependencies
         run: bash .github/scripts/install-arch-deps.sh
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLURVIKO_EMBEDDED_TERMINAL=ON
       - name: Build
         run: cmake --build build --parallel 2
       - name: Run headless regression tests

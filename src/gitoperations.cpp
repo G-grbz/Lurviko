@@ -161,7 +161,8 @@ struct Context {
     QString root, gitDir, commonDir, ref, head, branch, upstream, remote, remoteRef, remoteUrl;
     QStringList pushUrls;
     bool detached = false, dirty = false, dirtyKnown = false, countsKnown = false, inProgress = false;
-    int ahead = 0, behind = 0;
+    int ahead = 0, behind = 0, unpushed = 0;
+    bool unpushedKnown = false;
     QVariantList changes;
     QHash<QString, QList<QByteArray>> paths;
     bool truncated = false, conflicts = false;
@@ -169,7 +170,7 @@ struct Context {
 struct Result {
     QVariantMap info;
     QVariantList changes, history, upstreamTargets, tags, steps;
-    QVariantMap tagInfo;
+    QVariantMap tagInfo, outgoing;
     QString kind, detailText, error, message, root, commonDir, localCommit, localTag;
     QStringList touched;
     bool ok = false, wrote = false;
@@ -180,6 +181,7 @@ QVariantMap publicInfo(const Context& c)
             {"unborn", c.head.isEmpty()}, {"upstream", c.upstream}, {"remote", c.remote},
             {"remoteBranch", c.remoteRef}, {"webUrl", GitOperations::remoteWebUrl(c.remoteUrl).toString()},
             {"ahead", c.ahead}, {"behind", c.behind}, {"countsKnown", c.countsKnown},
+            {"unpushed", c.unpushed}, {"unpushedKnown", c.unpushedKnown},
             {"dirty", c.dirty}, {"dirtyKnown", c.dirtyKnown}, {"inProgress", c.inProgress},
             {"changesTruncated", c.truncated}};
 }
@@ -230,6 +232,27 @@ void parseChanges(Context& c, const QByteArray& output)
     }
     c.dirtyKnown = true;
 }
+// Revision arguments that exclude everything already published. The upstream
+// wins; a branch without one is compared with every remote-tracking branch. A
+// repository without remote-tracking refs has no notion of "not pushed yet".
+QStringList publishedExclusion(Runner& git, const Context& c, QString* label = nullptr)
+{
+    if (c.head.isEmpty()) return {};
+    if (!c.upstream.isEmpty()) {
+        if (git.run({"rev-parse", "--verify", "-q", c.upstream}, {}, {}, false).code != 0) return {};
+        if (label) *label = c.upstream.startsWith("refs/remotes/") ? c.upstream.mid(13) : c.upstream;
+        return {"--not", c.upstream};
+    }
+    if (git.run({"for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/"}).output.trimmed().isEmpty()) return {};
+    if (label) *label = QStringLiteral("remotes");
+    return {"--not", "--remotes"};
+}
+QStringList oidLines(const QByteArray& output)
+{
+    QStringList result;
+    for (const auto& line : output.split('\n')) { const auto hash = oid(line); if (!hash.isEmpty()) result.append(hash); }
+    return result;
+}
 void snapshot(Runner& git, Context& c, bool details)
 {
     const auto symbolic = git.run({"symbolic-ref", "-q", "HEAD"}, {}, {}, false);
@@ -251,6 +274,15 @@ void snapshot(Runner& git, Context& c, bool details)
         if (counts.code == 0 && values.size() == 2) {
             c.ahead = values.at(0).toInt(&left); c.behind = values.at(1).toInt(&right);
             c.countsKnown = left && right && c.ahead >= 0 && c.behind >= 0;
+        }
+    }
+    if (c.countsKnown) { c.unpushed = c.ahead; c.unpushedKnown = true; }
+    else if (c.upstream.isEmpty() && !c.head.isEmpty()) {
+        const auto exclusion = publishedExclusion(git, c);
+        if (!exclusion.isEmpty()) {
+            const auto count = git.run(QStringList{"rev-list", "--count", "--max-count=1000", "HEAD"} + exclusion + QStringList{"--"}, {}, {}, false);
+            bool ok = false; const int value = QString::fromLatin1(count.output).trimmed().toInt(&ok);
+            if (count.code == 0 && ok && value >= 0) { c.unpushed = value; c.unpushedKnown = true; }
         }
     }
     if (!c.remote.isEmpty() && c.remote != ".") {
@@ -458,6 +490,49 @@ void sendTag(Runner& git, const QString& remote, const QString& tag)
 {
     git.run({"push", "--porcelain", "--", remote, "refs/tags/" + tag + ":refs/tags/" + tag}, {}, {}, true, true);
 }
+constexpr int maxOutgoingCommits = 100;
+constexpr int maxCommitFiles = 2000;
+// File list of one commit against its first parent (merges included), so the
+// review shows exactly what the branch gains from it.
+QVariantList commitFiles(Runner& git, const QString& hash, const QString& parent, QVariantMap& counts, bool& truncated)
+{
+    const auto args = parent.isEmpty()
+        ? QStringList{"diff-tree", "--root", "--no-commit-id", "-r", "-z", "--name-status", "-M", hash}
+        : QStringList{"diff-tree", "--no-commit-id", "-r", "-z", "--name-status", "-M", parent, hash};
+    const auto fields = git.run(args).output.split('\0');
+    QVariantList files;
+    int added = 0, modified = 0, deleted = 0, renamed = 0;
+    for (int i = 0; i < fields.size() && !fields.at(i).isEmpty();) {
+        const char letter = fields.at(i).at(0);
+        const bool pair = letter == 'R' || letter == 'C';
+        if (i + (pair ? 2 : 1) >= fields.size()) break;
+        const auto old = pair ? QFile::decodeName(fields.at(i + 1)) : QString();
+        const auto path = QFile::decodeName(fields.at(i + (pair ? 2 : 1)));
+        i += pair ? 3 : 2;
+        const QString status = letter == 'A' ? "added" : letter == 'D' ? "deleted" : letter == 'R' ? "renamed"
+                             : letter == 'C' ? "copied" : "modified";
+        if (status == "added" || status == "copied") ++added;
+        else if (status == "deleted") ++deleted;
+        else if (status == "renamed") ++renamed;
+        else ++modified;
+        if (files.size() >= maxCommitFiles) { truncated = true; continue; }
+        files.append(QVariantMap{{"path", path}, {"oldPath", old}, {"status", status}});
+    }
+    counts = {{"added", added}, {"modified", modified}, {"deleted", deleted}, {"renamed", renamed}};
+    return files;
+}
+QHash<QString, QStringList> tagsByCommit(Runner& git)
+{
+    QHash<QString, QStringList> result;
+    const auto records = git.run({"for-each-ref", "--format=%(refname:strip=2)%00%(objectname)%00%(*objectname)%00", "refs/tags"}).output.split('\0');
+    for (int i = 0; i + 2 < records.size(); i += 3) {
+        const auto name = QString::fromUtf8(records.at(i)).trimmed();
+        const auto peeled = oid(records.at(i + 2));
+        const auto target = peeled.isEmpty() ? oid(records.at(i + 1)) : peeled;
+        if (!name.isEmpty() && !target.isEmpty()) result[target].append(name);
+    }
+    return result;
+}
 Result perform(const Input& input)
 {
     Result result; result.kind = input.kind;
@@ -466,7 +541,7 @@ Result perform(const Input& input)
     try {
         auto c = resolve(git);
         result.root = c.root; result.commonDir = c.commonDir;
-        const bool writing = QStringList{"sync", "fetch", "pull", "push", "commit", "upstream", "create-tag", "push-tag", "apply-patch"}.contains(input.kind);
+        const bool writing = QStringList{"sync", "fetch", "pull", "push", "commit", "undo-commit", "upstream", "create-tag", "push-tag", "apply-patch"}.contains(input.kind);
         if (writing) {
             const auto directory = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/git-operations";
             if (!QDir().mkpath(directory)) throw Failure{text(input.tr, "Cannot create the Git operation lock directory.", "Git işlem kilidi dizini oluşturulamadı.")};
@@ -480,6 +555,34 @@ Result perform(const Input& input)
         if (input.kind == "metadata") { result.ok = true; return result; }
         if (input.kind == "tags") { const auto tags = inspectTags(git, c, false); result.tags = tagRows(tags); result.tagInfo = tagInformation(tags); result.ok = true; return result; }
         if (input.kind == "changes") { result.changes = c.changes; result.ok = true; return result; }
+        if (input.kind == "outgoing") {
+            QString base;
+            const auto exclusion = publishedExclusion(git, c, &base);
+            QVariantList commits;
+            bool truncated = false;
+            if (!exclusion.isEmpty()) {
+                const auto tags = tagsByCommit(git);
+                const auto fields = git.run(QStringList{"log", "-n", QString::number(maxOutgoingCommits + 1),
+                    "--format=%H%x00%h%x00%an%x00%aI%x00%P%x00%B%x00", "HEAD"} + exclusion + QStringList{"--"}).output.split('\0');
+                for (int i = 0; i + 5 < fields.size(); i += 6) {
+                    git.check();
+                    const auto hash = oid(fields.at(i)); if (hash.isEmpty()) continue;
+                    if (commits.size() >= maxOutgoingCommits) { truncated = true; break; }
+                    const auto parents = QString::fromLatin1(fields.at(i + 4)).split(' ', Qt::SkipEmptyParts);
+                    const auto body = QString::fromUtf8(fields.at(i + 5)).trimmed().left(65536);
+                    QVariantMap counts; bool filesTruncated = false;
+                    const auto files = commitFiles(git, hash, parents.isEmpty() ? QString() : parents.first(), counts, filesTruncated);
+                    commits.append(QVariantMap{{"hash", hash}, {"shortHash", QString::fromUtf8(fields.at(i + 1))},
+                        {"author", QString::fromUtf8(fields.at(i + 2))}, {"date", QString::fromUtf8(fields.at(i + 3))},
+                        {"subject", body.section('\n', 0, 0).left(1000)}, {"message", body}, {"merge", parents.size() > 1},
+                        {"root", parents.isEmpty()}, {"files", files}, {"counts", counts}, {"filesTruncated", filesTruncated},
+                        {"tags", tags.value(hash)}});
+                }
+            }
+            result.outgoing = {{"available", !exclusion.isEmpty()}, {"base", base}, {"head", c.head},
+                               {"commits", commits}, {"truncated", truncated}};
+            result.ok = true; return result;
+        }
         if (input.kind == "check-patch" || input.kind == "apply-patch") {
             const auto file = input.parameters.value("path").toString();
             const QFileInfo patchFile(file);
@@ -634,6 +737,10 @@ Result perform(const Input& input)
             } else result.message = text(input.tr, "Repository is already up to date.", "Depo zaten güncel.");
         } else if (input.kind == "push") {
             requireUpstream(input, c);
+            const auto expected = input.parameters.value("expectedHead").toString();
+            if (!expected.isEmpty() && expected != c.head)
+                throw Failure{text(input.tr, "The commits changed after review. Review them again before pushing; nothing was sent.",
+                                   "İncelemeden sonra commit'ler değişti. Göndermeden önce yeniden incele; hiçbir şey gönderilmedi.")};
             auto latest = resolve(git); snapshot(git, latest, false); assertSame(input, c, latest);
             result.wrote = true;
             try { pushUpstream(git, c); }
@@ -728,6 +835,45 @@ Result perform(const Input& input)
                 step(result, "success", text(input.tr, "Tag pushed: ", "Tag uzak depoya gönderildi: ") + tag);
             }
             result.message = text(input.tr, "Commit created: ", "Commit oluşturuldu: ") + commit.left(8);
+        } else if (input.kind == "undo-commit") {
+            if (c.detached || c.head.isEmpty()) throw Failure{text(input.tr, "Switch to a branch with commits before undoing.", "Geri almadan önce commit içeren bir dala geç.")};
+            if (c.inProgress) throw Failure{text(input.tr, "Finish the current merge or rebase first.", "Önce mevcut merge veya rebase işlemini tamamla.")};
+            if (input.parameters.value("expectedHead").toString() != c.head)
+                throw Failure{text(input.tr, "The branch changed after review. Refresh before undoing; nothing was changed.",
+                                   "İncelemeden sonra dal değişti. Geri almadan önce yenile; hiçbir şey değiştirilmedi.")};
+            const auto exclusion = publishedExclusion(git, c);
+            if (exclusion.isEmpty()) throw Failure{text(input.tr, "No remote branch to compare with, so unpushed commits cannot be determined.",
+                                                        "Karşılaştırılacak uzak dal yok; gönderilmemiş commit'ler belirlenemiyor.")};
+            const auto unpushed = oidLines(git.run(QStringList{"rev-list", "HEAD"} + exclusion + QStringList{"--"}).output);
+            const auto target = oid(input.parameters.value("target").toString().toLatin1());
+            if (target.isEmpty() || !unpushed.contains(target))
+                throw Failure{text(input.tr, "Only commits that have not been pushed can be undone. Nothing was changed.",
+                                   "Yalnızca gönderilmemiş commit'ler geri alınabilir. Hiçbir şey değiştirilmedi.")};
+            const auto parent = oid(git.run({"rev-parse", "--verify", "-q", target + "^1"}, {}, {}, false).output);
+            if (parent.isEmpty()) throw Failure{text(input.tr, "The repository's first commit cannot be undone.", "Deponun ilk commit'i geri alınamaz.")};
+            const auto removed = oidLines(git.run({"rev-list", parent + ".." + c.head, "--"}).output);
+            // A merge may bring already published history into the range; the
+            // branch would then lose more than the reviewed unpushed commits.
+            for (const auto& hash : removed) if (!unpushed.contains(hash))
+                throw Failure{text(input.tr, "Undoing this commit would also drop already pushed history. Nothing was changed.",
+                                   "Bu commit'i geri almak gönderilmiş geçmişi de düşürür. Hiçbir şey değiştirilmedi.")};
+            result.touched = nulPaths(git.run({"diff", "--name-only", "--no-renames", "-z", parent, c.head, "--"}).output, c.root);
+            const auto tags = tagsByCommit(git);
+            QStringList orphanTags;
+            for (const auto& hash : removed) orphanTags += tags.value(hash);
+            auto latest = resolve(git); snapshot(git, latest, false); assertSame(input, c, latest);
+            result.wrote = true;
+            // Compare-and-swap on the branch only: equivalent to `reset --soft`,
+            // so the index and working tree keep every change of the removed commits.
+            git.run({"update-ref", "-m", QString("lurviko: undo %1 commit(s)").arg(removed.size()), c.ref, parent, c.head}, {}, {}, true, false, true);
+            const auto count = QString::number(removed.size());
+            step(result, "success", input.tr ? count + " commit geri alındı. Değişiklikleri stage edilmiş olarak duruyor."
+                                             : count + " commit(s) undone. Their changes are kept as staged changes.");
+            step(result, "info", text(input.tr, "Previous branch tip kept in the reflog: ", "Önceki dal ucu reflog'da duruyor: ") + c.head.left(8)
+                                 + " (git reset --soft " + c.head.left(8) + ")");
+            for (const auto& name : orphanTags)
+                step(result, "warning", text(input.tr, "Local tag now points outside the branch: ", "Yerel tag artık dal dışındaki bir commit'i gösteriyor: ") + name);
+            result.message = input.tr ? count + " commit geri alındı; değişiklikler korundu." : count + " commit(s) undone; changes kept.";
         } else if (input.kind == "create-tag" || input.kind == "push-tag") {
             if (c.head.isEmpty()) throw Failure{text(input.tr, "Cannot tag an empty repository.", "Boş depoda tag oluşturulamaz.")};
             const auto name = input.parameters.value("name").toString();
@@ -786,7 +932,7 @@ struct GitOperations::Private {
     QString program, directory, discoveredRoot, pendingKind = "metadata", error, progress, lastCommit;
     QVariantMap info;
     QVariantList changes, history, upstreamTargets, tags, steps;
-    QVariantMap tagInfo;
+    QVariantMap tagInfo, outgoing;
     QString detailText, patchPreview;
     QPointer<GitStatusCache> cache;
     QPointer<QFutureWatcher<Result>> reader, writer;
@@ -837,6 +983,7 @@ QVariantList GitOperations::history() const { return d->history; }
 QVariantList GitOperations::upstreamTargets() const { return d->upstreamTargets; }
 QVariantList GitOperations::tags() const { return d->tags; }
 QVariantMap GitOperations::tagInfo() const { return d->tagInfo; }
+QVariantMap GitOperations::outgoing() const { return d->outgoing; }
 QVariantList GitOperations::operationSteps() const { return d->steps; }
 QString GitOperations::detailText() const { return d->detailText; }
 QString GitOperations::patchPreview() const { return d->patchPreview; }
@@ -850,7 +997,7 @@ void GitOperations::setContext(const QString& location, bool directory)
     if (!path.isEmpty()) path = directory ? QDir::cleanPath(path) : QFileInfo(path).absolutePath();
     if (path == d->directory) return;
     ++d->generation; if (d->readCancelled) d->readCancelled->store(true);
-    d->directory = path; d->discoveredRoot.clear(); d->info.clear(); d->changes.clear(); d->history.clear(); d->upstreamTargets.clear(); d->tags.clear(); d->tagInfo.clear(); d->steps.clear(); d->detailText.clear();
+    d->directory = path; d->discoveredRoot.clear(); d->info.clear(); d->changes.clear(); d->history.clear(); d->upstreamTargets.clear(); d->tags.clear(); d->tagInfo.clear(); d->outgoing.clear(); d->steps.clear(); d->detailText.clear();
     d->pendingKind = "metadata"; d->pending = false; d->metadataAfter = false;
     d->loading = !path.isEmpty() && !d->program.isEmpty();
     d->error.clear(); d->debounce.stop(); emit changed(); emit detailsChanged();
@@ -891,6 +1038,7 @@ void GitOperations::startRead()
                 if (result.kind == "history") d->history = result.history;
                 if (result.kind == "targets") d->upstreamTargets = result.upstreamTargets;
                 if (result.kind == "tags") { d->tags = result.tags; d->tagInfo = result.tagInfo; }
+                if (result.kind == "outgoing") d->outgoing = result.outgoing;
                 if (result.kind == "diff" || result.kind == "compare") d->detailText = result.detailText;
                 emit detailsChanged();
             } else if (d->info.isEmpty()) d->info.clear();
@@ -938,11 +1086,13 @@ void GitOperations::loadHistory() { read("history", true); }
 void GitOperations::loadDiff(bool compare) { read(compare ? "compare" : "diff", true); }
 void GitOperations::loadUpstreams() { read("targets", true); }
 void GitOperations::loadTags() { read("tags", true); }
+void GitOperations::loadOutgoing() { read("outgoing", true); }
 void GitOperations::clearResult() { if (!d->busy) { d->steps.clear(); d->error.clear(); emit changed(); } }
 void GitOperations::synchronize() { write("sync"); }
 void GitOperations::fetch() { write("fetch"); }
 void GitOperations::pull() { write("pull"); }
-void GitOperations::push() { write("push"); }
+void GitOperations::push(const QString& expectedHead) { write("push", {{"expectedHead", expectedHead}}); }
+void GitOperations::undoCommits(const QString& target, const QString& expectedHead) { write("undo-commit", {{"target", target}, {"expectedHead", expectedHead}}); }
 void GitOperations::commit(const QStringList& ids, const QString& message, bool pushAfter, const QString& tag) { write("commit", {{"ids", ids}, {"message", message}, {"pushAfter", pushAfter}, {"tag", tag}}); }
 void GitOperations::createTag(const QString& name, bool pushRemote) { write("create-tag", {{"name", name}, {"send", pushRemote}}); }
 void GitOperations::pushTag(const QString& name) { write("push-tag", {{"name", name}}); }

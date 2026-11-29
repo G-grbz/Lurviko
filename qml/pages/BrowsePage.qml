@@ -80,7 +80,10 @@ Item {
     property int toolbarRecoverySeen: 0
     property int toolbarRecoveryApplied: 0
 
-    onCurrentTabChanged: Qt.callLater(page.ensureActiveTabVisible)
+    onCurrentTabChanged: {
+        Qt.callLater(page.ensureActiveTabVisible)
+        page.syncTerminalTabWithFileTab()
+    }
     readonly property string visibleLocation: activePane && activePane.currentLocation !== undefined
                                               ? activePane.currentLocation : initialLocation
     onActivePaneChanged: {
@@ -760,6 +763,198 @@ Item {
         wheelSpeedField.text = String(AppTheme.wheelScrollStep)
     }
 
+    // --- Embedded terminal panel -------------------------------------------
+    // The window's TerminalDock owns the panel so its shells outlive this
+    // page; without one (a standalone page) the page keeps its own.
+    property var terminalDock: null
+    Loader {
+        id: ownTerminalDock
+        active: !page.terminalDock
+        sourceComponent: TerminalDock { lang: page.lang }
+    }
+    readonly property var dock: page.terminalDock || ownTerminalDock.item
+    // The panel while this page shows it, null otherwise.
+    readonly property var terminalPanel: page.dock && page.dock.host === page ? page.dock.panel : null
+    property bool terminalPanelOpen: false
+    readonly property bool terminalPanelShown: page.terminalPanelOpen && !!page.terminalPanel
+    // A program still runs in a shell that is not on screen.
+    readonly property bool terminalMinimized: !!page.dock && page.dock.busy && !page.terminalPanelShown
+
+    Component.onDestruction: if (page.dock) page.dock.detach(page)
+
+    Connections {
+        target: page.terminalPanel
+        function onToastRequested(message) { page.showToast(message) }
+        function onTabFolderRequested(path) { page.showFolderTabFor(path) }
+        function onExternalRequested(path) {
+            if (page.activePane && page.activePane.fileOperations)
+                page.activePane.fileOperations.openTerminal(path)
+        }
+        function onCloseRequested() { page.hideTerminalPanel() }
+        function onHideRequested() { page.hideTerminalPanel() }
+        function onNavigateRequested(path) {
+            if (page.activePane && page.terminalLocation(page.activePane) !== path)
+                page.activePane.navigateTo(path)
+        }
+    }
+    Binding {
+        target: page.terminalPanel
+        when: !!page.terminalPanel
+        property: "location"
+        value: page.terminalLocation(page.activePane)
+        restoreMode: Binding.RestoreNone
+    }
+
+    // --- terminal <-> file tab sync ------------------------------------------
+    function localFolderPath(location) {
+        let path = String(location || "")
+        if (path.startsWith("file://"))
+            path = decodeURIComponent(path.substring(7))
+        if (path.length > 1 && path.endsWith("/"))
+            path = path.substring(0, path.length - 1)
+        return path
+    }
+
+    // A terminal tab became active: show its folder's file tab, opening and
+    // switching to a new one regardless of the "activate new tabs" setting.
+    function showFolderTabFor(path) {
+        const target = page.localFolderPath(path)
+        if (!target.startsWith("/") || currentTab < 0 || currentTab >= tabs.length)
+            return
+        if (page.localFolderPath(tabs[currentTab].location) === target)
+            return
+        // The file tab change this causes must not echo back to the terminal.
+        page.terminalTabSyncTarget = target
+        for (let i = 0; i < tabs.length; ++i) {
+            if (page.localFolderPath(tabs[i].location) === target) {
+                page.switchToTab(i)
+                return
+            }
+        }
+        page.addTab(target, true)
+    }
+    property string terminalTabSyncTarget: ""
+    function syncTerminalTabWithFileTab() {
+        const panel = page.terminalPanel
+        if (!panel || currentTab < 0 || currentTab >= tabs.length)
+            return
+        const folder = page.localFolderPath(tabs[currentTab].location)
+        const echo = folder === page.terminalTabSyncTarget
+        page.terminalTabSyncTarget = ""
+        if (!echo)
+            panel.showTerminalTabFor(folder)
+    }
+
+    // Local directory of a pane as a plain path, or "" for places a shell
+    // cannot enter (categories, trash, network and cloud locations).
+    function terminalLocation(pane) {
+        if (!pane || pane.isCategoryLocation || !pane.currentLocationIsLocal)
+            return ""
+        let location = String(pane.currentLocation)
+        if (location.startsWith("file://"))
+            location = decodeURIComponent(location.substring(7))
+        return location
+    }
+
+    function terminalUnavailableHere() {
+        page.showToast(page.lang.language === "tr"
+            ? "Terminal bu konumda kullanılamaz; yerel bir klasöre geçin."
+            : "The terminal is not available here; open a local folder.")
+    }
+
+    // Takes the panel from the dock (creating it when needed) into this page.
+    function acquireTerminalPanel() {
+        const fresh = !page.dock.panel
+        const start = page.terminalStartDirectory
+        page.terminalStartDirectory = ""
+        const panel = page.dock.ensurePanel(start, page.terminalLocation(page.activePane))
+        if (page.dock.host !== page)
+            page.dock.attach(page, terminalSlot)
+        // A restored session gets an extra tab for the requested folder; a
+        // fresh panel already started there.
+        if (fresh && start.length)
+            panel.openInDirectory(start)
+        return panel
+    }
+
+    function showTerminalPanel() {
+        if (!page.dock) return
+        // Categories, trash and network places have no directory for a shell.
+        const existing = page.dock.panel
+        if (!(existing && existing.hasSessions) && page.terminalLocation(page.activePane) === "") {
+            page.terminalUnavailableHere()
+            return
+        }
+        const panel = page.acquireTerminalPanel()
+        page.terminalPanelOpen = true
+        panel.claimFocus()
+    }
+
+    // Hides the panel; shells keep running and a busy one leaves a badge in
+    // the status bar.
+    function hideTerminalPanel() {
+        const panel = page.terminalPanel
+        const hadFocus = panel && panel.terminalFocused
+        page.terminalPanelOpen = false
+        if (panel && !panel.hasSessions)
+            page.dock.discard() // the last shell exited: start fresh next time
+        if (hadFocus && page.activePane)
+            page.activePane.forceActiveFocus()
+    }
+
+    // Ends every shell without asking (a restart starts from the saved session).
+    function discardTerminalPanel() {
+        page.terminalPanelOpen = false
+        if (page.dock) page.dock.discard()
+    }
+
+    // F4: open and focus; when the terminal already has focus, hide it.
+    function toggleTerminalPanel() {
+        if (!TerminalSupport.available) {
+            page.openExternalTerminalHere()
+            return
+        }
+        const panel = page.terminalPanel
+        if (!page.terminalPanelShown) {
+            page.showTerminalPanel()
+        } else if (!panel.terminalFocused) {
+            panel.claimFocus()
+        } else {
+            page.hideTerminalPanel()
+        }
+    }
+
+    // "Open in Terminal" from a context menu (folder, background, breadcrumb).
+    property string terminalStartDirectory: ""
+    function openEmbeddedTerminalAt(location) {
+        let path = String(location)
+        if (path.startsWith("file://"))
+            path = decodeURIComponent(path.substring(7))
+        if (!path.startsWith("/")) {
+            page.terminalUnavailableHere()
+            return
+        }
+        if (!page.dock) return
+        const existed = !!page.dock.panel
+        if (!existed)
+            page.terminalStartDirectory = path   // the first tab starts there
+        const panel = page.acquireTerminalPanel()
+        page.terminalPanelOpen = true
+        if (existed)
+            panel.openInDirectory(path)
+        else
+            panel.claimFocus()
+    }
+
+    // Shift+F4: the user's own terminal application, never in a category.
+    function openExternalTerminalHere() {
+        if (page.terminalLocation(page.activePane) === "") {
+            page.terminalUnavailableHere()
+            return
+        }
+        page.activePane.openTerminalHere()
+    }
+
     function setSplitEnabled(enabled) {
         if (!enabled) {
             page.activePane = leftPane
@@ -798,13 +993,14 @@ Item {
         if (action === "containing_folder") return pane.fileShortcutsAllowed && pane.selectedCount === 1
         if (action === "rename") return pane.renameShortcutAllowed
                                        && (!pane.inlineRenameUrl.length || pane.inlineRenameUrl !== pane.selectedUrl)
-        if (action === "cancel" || action === "find" || action === "location") return true
+        if (action === "cancel" || action === "find" || action === "location" || action === "terminal_panel") return true
         return pane.fileShortcutsAllowed
     }
 
     function runShortcutAction(action) {
         switch (action) {
-        case "terminal": page.activePane.openTerminalHere(); break
+        case "terminal": page.openExternalTerminalHere(); break
+        case "terminal_panel": page.toggleTerminalPanel(); break
         case "select_all": page.activePane.selectAll(); break
         case "clear_selection": page.activePane.clearSelection(); break
         case "copy": page.activePane.copySelection(); break
@@ -1972,99 +2168,140 @@ Item {
             }
         }
 
+        // Files on top, the embedded terminal (F4) docked underneath.
         SplitView {
-            id: splitView
+            id: terminalSplit
+            objectName: "browserTerminalSplit"
             Layout.fillWidth: true
             Layout.fillHeight: true
-            orientation: Qt.Horizontal
+            orientation: Qt.Vertical
 
-            // A clear divider in every theme: a hairline with a centred grip
-            // that turns to the accent colour while hovered or dragged.
             handle: Item {
-                id: splitHandle
-                objectName: "browserSplitHandle"
-                implicitWidth: 14
+                id: terminalSplitHandle
+                implicitHeight: 10
                 readonly property bool hovered: SplitHandle.hovered
                 readonly property bool pressed: SplitHandle.pressed
                 Rectangle {
-                    anchors.horizontalCenter: parent.horizontalCenter
-                    anchors.top: parent.top
-                    anchors.bottom: parent.bottom
-                    anchors.topMargin: 8
-                    anchors.bottomMargin: 8
-                    width: 1
-                    color: splitHandle.hovered || splitHandle.pressed ? AppTheme.accentBorder : AppTheme.borderStrong
-                }
-                Rectangle {
-                    objectName: "browserSplitGrip"
                     anchors.centerIn: parent
-                    width: splitHandle.pressed || splitHandle.hovered ? 6 : 4
-                    height: splitHandle.pressed ? 56 : 44
-                    radius: width / 2
-                    color: splitHandle.pressed ? AppTheme.accent
-                         : splitHandle.hovered ? AppTheme.accentBorder
-                         : Qt.rgba(AppTheme.textMuted.r, AppTheme.textMuted.g, AppTheme.textMuted.b, 0.55)
-                    Behavior on height { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                    width: terminalSplitHandle.pressed ? 56 : 44
+                    height: terminalSplitHandle.pressed || terminalSplitHandle.hovered ? 6 : 4
+                    radius: height / 2
+                    color: terminalSplitHandle.pressed ? AppTheme.accent
+                         : terminalSplitHandle.hovered ? AppTheme.accentBorder
+                         : Qt.rgba(AppTheme.textMuted.r, AppTheme.textMuted.g, AppTheme.textMuted.b, 0.45)
                 }
-                HoverHandler { cursorShape: Qt.SplitHCursor }
+                HoverHandler { cursorShape: Qt.SplitVCursor }
             }
 
-            BrowserPane {
-                id: leftPane
-                objectName: "browserLeftPane"
-                SplitView.fillWidth: true
-                SplitView.minimumWidth: 340
-                unifiedSurface: page.headerHost !== null
-                categoryToolsHost: categoryToolsSlot
-                categoryToolsVisible: page.activePane === leftPane
-                navigationHost: page.splitEnabled ? null : navigationSlot
-                splitNavigation: page.splitEnabled
-                navigationVisible: page.activePane === leftPane
-                initialLocation: page.initialLocation
-                lang: page.lang
-                contentIndexModel: page.contentIndexModel
-                musicPlayer: page.musicPlayer
-                quickAccessModel: page.quickAccessModel
-                favoritesModel: page.favoritesModel
-                adminEditor: page.adminEditor
-                cloudAuth: page.cloudAuth
-                cloudIntegrationPreferences: page.cloudIntegrationPreferences
-                googleDrive: page.googleDrive
-                oneDrive: page.oneDrive
-                privateVault: page.privateVault
-                operationPresentation: page.operationPresentation
-                backNavigationEnabled: page.canGoBack()
-                forwardNavigationEnabled: page.canGoForward()
-                onLocationChangedByUser: function(location) {
-                    page.updateTabFromPane(location)
-                    page.quickAccessModel.setLastLocation(location)
-                    if (page.activePane === leftPane)
-                        page.sidebarLocationChanged(location)
+            SplitView {
+                id: splitView
+                SplitView.fillHeight: true
+                SplitView.minimumHeight: 180
+                orientation: Qt.Horizontal
+
+                // A clear divider in every theme: a hairline with a centred grip
+                // that turns to the accent colour while hovered or dragged.
+                handle: Item {
+                    id: splitHandle
+                    objectName: "browserSplitHandle"
+                    implicitWidth: 14
+                    readonly property bool hovered: SplitHandle.hovered
+                    readonly property bool pressed: SplitHandle.pressed
+                    Rectangle {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        anchors.topMargin: 8
+                        anchors.bottomMargin: 8
+                        width: 1
+                        color: splitHandle.hovered || splitHandle.pressed ? AppTheme.accentBorder : AppTheme.borderStrong
+                    }
+                    Rectangle {
+                        objectName: "browserSplitGrip"
+                        anchors.centerIn: parent
+                        width: splitHandle.pressed || splitHandle.hovered ? 6 : 4
+                        height: splitHandle.pressed ? 56 : 44
+                        radius: width / 2
+                        color: splitHandle.pressed ? AppTheme.accent
+                             : splitHandle.hovered ? AppTheme.accentBorder
+                             : Qt.rgba(AppTheme.textMuted.r, AppTheme.textMuted.g, AppTheme.textMuted.b, 0.55)
+                        Behavior on height { NumberAnimation { duration: 120; easing.type: Easing.OutCubic } }
+                    }
+                    HoverHandler { cursorShape: Qt.SplitHCursor }
                 }
-                onRequestToast: function(message) { page.showToast(message) }
-                onRequestNewTab: function(location) { page.addTab(location) }
-                onRequestRevealInNewTab: function(location, itemUrl) { page.revealInNewTab(location, itemUrl) }
-                onViewportScrollChanged: function(location, offset) { page.updateCurrentTabViewport(location, offset) }
-                onNavigationAboutToStart: function(location, viewState) { page.rememberDirectoryView(location, viewState) }
-                onExternalRevealResolved: function(location, itemUrl, offset) { page.updateCurrentTabRevealState(location, itemUrl, offset) }
-                onBackNavigationRequested: page.goBack(leftPane)
-                onForwardNavigationRequested: page.goForward()
-                HoverHandler { onHoveredChanged: if (hovered) page.activePane = leftPane }
+
+                BrowserPane {
+                    id: leftPane
+                    objectName: "browserLeftPane"
+                    SplitView.fillWidth: true
+                    SplitView.minimumWidth: 340
+                    unifiedSurface: page.headerHost !== null
+                    categoryToolsHost: categoryToolsSlot
+                    categoryToolsVisible: page.activePane === leftPane
+                    navigationHost: page.splitEnabled ? null : navigationSlot
+                    splitNavigation: page.splitEnabled
+                    navigationVisible: page.activePane === leftPane
+                    initialLocation: page.initialLocation
+                    lang: page.lang
+                    contentIndexModel: page.contentIndexModel
+                    musicPlayer: page.musicPlayer
+                    quickAccessModel: page.quickAccessModel
+                    favoritesModel: page.favoritesModel
+                    adminEditor: page.adminEditor
+                    cloudAuth: page.cloudAuth
+                    cloudIntegrationPreferences: page.cloudIntegrationPreferences
+                    googleDrive: page.googleDrive
+                    oneDrive: page.oneDrive
+                    privateVault: page.privateVault
+                    operationPresentation: page.operationPresentation
+                    terminalMinimized: page.terminalMinimized
+                    terminalPrograms: page.dock ? page.dock.runningPrograms : []
+                    onTerminalRestoreRequested: page.showTerminalPanel()
+                    backNavigationEnabled: page.canGoBack()
+                    forwardNavigationEnabled: page.canGoForward()
+                    onLocationChangedByUser: function(location) {
+                        page.updateTabFromPane(location)
+                        page.quickAccessModel.setLastLocation(location)
+                        if (page.activePane === leftPane)
+                            page.sidebarLocationChanged(location)
+                    }
+                    onRequestToast: function(message) { page.showToast(message) }
+                    onRequestNewTab: function(location) { page.addTab(location) }
+                    onRequestEmbeddedTerminal: function(path) { page.openEmbeddedTerminalAt(path) }
+                    onRequestRevealInNewTab: function(location, itemUrl) { page.revealInNewTab(location, itemUrl) }
+                    onViewportScrollChanged: function(location, offset) { page.updateCurrentTabViewport(location, offset) }
+                    onNavigationAboutToStart: function(location, viewState) { page.rememberDirectoryView(location, viewState) }
+                    onExternalRevealResolved: function(location, itemUrl, offset) { page.updateCurrentTabRevealState(location, itemUrl, offset) }
+                    onBackNavigationRequested: page.goBack(leftPane)
+                    onForwardNavigationRequested: page.goForward()
+                    HoverHandler { onHoveredChanged: if (hovered) page.activePane = leftPane }
+                }
+
+                Loader {
+                    id: rightPaneLoader
+                    visible: page.splitEnabled
+                    active: page.splitEnabled
+                    SplitView.fillWidth: true
+                    SplitView.minimumWidth: 340
+                    sourceComponent: rightPaneComponent
+                    onLoaded: {
+                        item.currentLocation = leftPane.currentLocation
+                        const half = Math.max(340, splitView.width / 2)
+                        leftPane.SplitView.preferredWidth = half
+                        rightPaneLoader.SplitView.preferredWidth = half
+                    }
+                }
             }
 
-            Loader {
-                id: rightPaneLoader
-                visible: page.splitEnabled
-                active: page.splitEnabled
-                SplitView.fillWidth: true
-                SplitView.minimumWidth: 340
-                sourceComponent: rightPaneComponent
-                onLoaded: {
-                    item.currentLocation = leftPane.currentLocation
-                    const half = Math.max(340, splitView.width / 2)
-                    leftPane.SplitView.preferredWidth = half
-                    rightPaneLoader.SplitView.preferredWidth = half
-                }
+            // The dock's panel is placed here while this page shows it.
+            Item {
+                id: terminalSlot
+                objectName: "terminalSlot"
+                visible: page.terminalPanelShown
+                SplitView.minimumHeight: 120
+                SplitView.preferredHeight: page.dock ? page.dock.panelHeight : 260
+                onHeightChanged: if (visible && height >= 120 && page.dock) page.dock.panelHeight = Math.round(height)
+                onVisibleChanged: if (visible && page.terminalPanel) page.terminalPanel.claimFocus()
             }
         }
     }
@@ -2093,6 +2330,9 @@ Item {
                 oneDrive: page.oneDrive
                 privateVault: page.privateVault
                 operationPresentation: page.operationPresentation
+                terminalMinimized: page.terminalMinimized
+                terminalPrograms: page.dock ? page.dock.runningPrograms : []
+                onTerminalRestoreRequested: page.showTerminalPanel()
                 backNavigationEnabled: page.canGoBack()
                 forwardNavigationEnabled: page.canGoForward()
                 onLocationChangedByUser: function(location) {
@@ -2103,6 +2343,7 @@ Item {
                 onRequestToast: function(message) { page.showToast(message) }
                 HoverHandler { onHoveredChanged: if (hovered) page.activePane = rightPane }
                 onRequestNewTab: function(location) { page.addTab(location) }
+                onRequestEmbeddedTerminal: function(path) { page.openEmbeddedTerminalAt(path) }
                 onRequestRevealInNewTab: function(location, itemUrl) { page.revealInNewTab(location, itemUrl) }
                 onBackNavigationRequested: page.goBack(rightPane)
                 onForwardNavigationRequested: page.goForward()

@@ -233,6 +233,33 @@ Item {
                 dialog.close()
                 tryCompare(dialog, "visible", false)
             }
+            function test_push_opens_review_instead_of_pushing() {
+                const pane = page.activePane
+                const operations = findChild(pane, "paneGitOperations")
+                const dialog = findChild(pane, "gitDialog")
+                let started = 0
+                const counter = function() { if (operations.busy) ++started }
+                operations.changed.connect(counter)
+                pane.openGitAction("push", operations)
+                tryCompare(dialog, "opened", true)
+                compare(dialog.mode, "outgoing")
+                tryCompare(operations, "loading", false)
+                compare(started, 0)
+                // The fixture has no remote, so nothing can be reviewed or pushed.
+                compare(operations.outgoing.available, false)
+                compare(findChild(dialog, "gitConfirmPush").enabled, false)
+                compare(findChild(dialog, "gitUndoCommit").visible, false)
+                compare(findChild(dialog, "gitUndoConfirm").visible, false)
+                wait(40)
+                grabImage(window.contentItem).save("/tmp/lurviko-git-outgoing-dialog.png")
+                dialog.changeMode("info")
+                tryCompare(operations, "loading", false)
+                compare(findChild(dialog, "gitUnpushedBanner").visible, false)
+                mouseClick(findChild(dialog, "gitPushReview"))
+                compare(dialog.mode, "outgoing")
+                operations.changed.disconnect(counter)
+                compare(started, 0)
+            }
             function test_tabs_and_split_use_each_pane_repository() {
                 const primary = page.activePane
                 page.setSplitEnabled(true)

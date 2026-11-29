@@ -188,6 +188,8 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 4
 ```
 
+The embedded terminal panel (`F4`) is compiled from source with [libghostty-vt](https://github.com/ghostty-org/ghostty); building it needs **Zig 0.17.x** (build time only, nothing is added at run time). Arch provides `zig` in its repositories; elsewhere run `bash packaging/scripts/fetch-zig.sh` once before configuring, which downloads the pinned, checksum-verified toolchain into `.tools/`. Without Zig the build continues and `F4` falls back to your external terminal; pass `-DLURVIKO_EMBEDDED_TERMINAL=ON` to make it mandatory or `OFF` to skip it.
+
 Use fewer build workers on memory-constrained machines. To try the application before installation:
 
 ```bash
@@ -354,11 +356,35 @@ The editor detects conflicts in overlapping contexts and offers an explicit reas
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | New tab / close tab / reopen closed tab |
 | `Alt+Left` / `Alt+Right` / `Alt+Up` | Back / forward / parent directory |
 | `Ctrl+Shift+N` / `Ctrl+N` | New folder / new file |
-| `Shift+F4` | Open terminal here |
+| `F4` | Show / hide the embedded terminal panel (local folders only) |
+| `Shift+F4` | Open your external terminal here |
 | `F3` | Toggle split view |
 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Grid / List / Columns |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset icons |
 | `Alt+Enter` | Properties |
+
+### Embedded terminal
+
+`F4` docks a terminal under the file views. It supports tabs, side-by-side and
+top/bottom splits, search in the scrollback, Ctrl+click on links, and optional
+folder sync in either or both directions. Font, size, color scheme, background
+opacity, scrollback length and the shell (your default, Bash, Zsh, Fish, …) are
+set from the panel's gear button. Shells keep running while the panel is hidden,
+and the tabs, splits and their folders can be restored after a restart.
+While the terminal has focus, keys go to the shell; the terminal's own
+shortcuts are listed and can be changed under **Keyboard Shortcuts → Terminal**:
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` / `Ctrl+Shift+A` | Copy / paste / select all |
+| `Ctrl+Shift+F` | Find in terminal (`Enter` older, `Shift+Enter` newer) |
+| `Ctrl+Shift+T` / `Ctrl+Shift+W` | New tab / close terminal |
+| `Ctrl+PgUp` / `Ctrl+PgDown` | Previous / next terminal tab |
+| `Ctrl+Shift+E` / `Ctrl+Shift+O` | Split side by side / top and bottom |
+| `Alt+Shift+Left` / `Alt+Shift+Right` | Previous / next split |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Larger / smaller / reset text |
+| `Ctrl+Shift+K` | Clear scrollback |
+| `Ctrl+Shift+X` | Open the current folder in your external terminal |
 
 ## Development and checks
 

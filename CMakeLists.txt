@@ -86,6 +86,7 @@ find_package(KF6Wallet REQUIRED)
 find_package(KF6IconThemes REQUIRED)
 find_package(KF6Archive REQUIRED)
 find_package(KF6WindowSystem REQUIRED)
+include(cmake/LurvikoEmbeddedTerminal.cmake)
 
 add_executable(lurviko-access-helper src/fileaccesshelper.cpp src/fileaccesssecurity.cpp)
 target_link_libraries(lurviko-access-helper PRIVATE Qt6::Core Qt6::Concurrent)
@@ -413,6 +414,9 @@ qt_add_qml_module(lurviko
         qml/components/CategoryDateHeader.qml
         qml/components/CategoryTimeline.qml
         qml/components/ChecksumPanel.qml
+        qml/components/TerminalDock.qml
+        qml/components/TerminalPanel.qml
+        qml/components/TerminalSplitNode.qml
         qml/components/SharedFolderBadge.qml
         qml/components/SftpConnections.qml
         qml/pages/HomePage.qml
@@ -446,6 +450,45 @@ target_link_libraries(lurviko PRIVATE
     KF6::WindowSystem
     OpenSSL::Crypto
 )
+
+if(LURVIKO_HAS_EMBEDDED_TERMINAL)
+    # Feasibility check for the embedded terminal engine; not installed.
+    add_executable(lurviko-terminal-spike EXCLUDE_FROM_ALL
+        tests/terminal/terminal-engine-spike.cpp
+        src/terminal/terminalpty.cpp
+        src/terminal/terminalpty.h)
+    target_include_directories(lurviko-terminal-spike PRIVATE src)
+    target_link_libraries(lurviko-terminal-spike PRIVATE Qt6::Core ghostty-vt-static)
+endif()
+
+# Embedded terminal widget, also built standalone so it can be exercised
+# without the whole application (tests/terminal/terminal-preview.qml).
+if(LURVIKO_HAS_EMBEDDED_TERMINAL)
+    add_library(lurviko-terminal STATIC
+        src/terminal/terminalpty.cpp
+        src/terminal/terminalpty.h
+        src/terminal/terminalview.cpp
+        src/terminal/terminalview.h)
+    target_include_directories(lurviko-terminal PUBLIC src)
+    target_link_libraries(lurviko-terminal PUBLIC Qt6::Quick ghostty-vt-static)
+
+    qt_add_executable(lurviko-terminal-preview EXCLUDE_FROM_ALL tests/terminal/terminal-preview.cpp)
+    qt_add_qml_module(lurviko-terminal-preview
+        URI LurvikoTerminalPreview
+        VERSION 1.0
+        QML_FILES tests/terminal/Preview.qml
+        NO_RESOURCE_TARGET_PATH)
+    target_link_libraries(lurviko-terminal-preview PRIVATE lurviko-terminal Qt6::Quick Qt6::QuickControls2)
+endif()
+
+target_sources(lurviko PRIVATE src/terminal/terminalsupport.cpp src/terminal/terminalsupport.h)
+if(LURVIKO_HAS_EMBEDDED_TERMINAL)
+    target_link_libraries(lurviko PRIVATE lurviko-terminal)
+    target_compile_definitions(lurviko PRIVATE LURVIKO_HAS_EMBEDDED_TERMINAL=1)
+    # MIT/BSD notices of the statically linked engine and its libraries.
+    install(FILES packaging/licenses/embedded-terminal-NOTICES.txt
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/Lurviko/licenses)
+endif()
 
 install(TARGETS lurviko-access-helper RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR})
 install(TARGETS lurviko

@@ -23,6 +23,7 @@ pkgbase = lurviko
 	makedepends = cmake>=3.21
 	makedepends = extra-cmake-modules
 	makedepends = ninja
+	makedepends = zig
 	depends = gcc-libs
 	depends = glibc
 	depends = qt6-base>=6.8

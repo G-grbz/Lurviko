@@ -8,6 +8,10 @@
 #include <QAbstractOAuth2>
 #include <QHostAddress>
 #include <KWallet>
+#include <QDBusConnection>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QOAuth2AuthorizationCodeFlow>
 #include <QOAuthHttpServerReplyHandler>
 #include <QSettings>
@@ -258,10 +262,36 @@ bool CloudAuthManager::ensureWallet()
     }
     m_walletReady = false;
 
-    m_wallet = KWallet::Wallet::openWallet(KWallet::Wallet::LocalWallet(), 0, KWallet::Wallet::Asynchronous);
-    if (!m_wallet)
-        return false;
+    // Even in Asynchronous mode KWallet::Wallet::openWallet() makes blocking
+    // D-Bus calls (isEnabled, openAsync). When kwalletd still has to be
+    // started, or does not answer, those block the GUI thread for the whole
+    // D-Bus timeout (~25 s). Wake the daemon with a non-blocking call first
+    // and open the wallet only after it has answered.
     m_walletOpening = true;
+    const QDBusMessage probe = QDBusMessage::createMethodCall(QStringLiteral("org.kde.kwalletd6"),
+                                                              QStringLiteral("/modules/kwalletd6"),
+                                                              QStringLiteral("org.kde.KWallet"),
+                                                              QStringLiteral("isEnabled"));
+    auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(probe, 30000), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *call) {
+        call->deleteLater();
+        const QDBusPendingReply<bool> reply = *call;
+        if (reply.isError() || !reply.value()) {
+            m_walletOpening = false; // no wallet service; a later request tries again
+            return;
+        }
+        openWallet();
+    });
+    return false;
+}
+
+void CloudAuthManager::openWallet()
+{
+    m_wallet = KWallet::Wallet::openWallet(KWallet::Wallet::LocalWallet(), 0, KWallet::Wallet::Asynchronous);
+    if (!m_wallet) {
+        m_walletOpening = false;
+        return;
+    }
     connect(m_wallet, &KWallet::Wallet::walletOpened, this, [this](bool success) {
         m_walletOpening = false;
         if (!success || !m_wallet || !m_wallet->isOpen()) {
@@ -286,7 +316,6 @@ bool CloudAuthManager::ensureWallet()
         QTimer::singleShot(0, this, &CloudAuthManager::restoreGoogleSession);
         QTimer::singleShot(0, this, &CloudAuthManager::restoreOneDriveSession);
     });
-    return false;
 }
 
 void CloudAuthManager::loadGoogleSecretsFromWallet()

@@ -44,7 +44,6 @@ MusicLibraryManager::MusicLibraryManager(QObject *parent)
     : QObject(parent)
 {
     m_trackNotifyTimer.setSingleShot(true);
-    m_trackNotifyTimer.setInterval(250);
     connect(&m_trackNotifyTimer, &QTimer::timeout, this, &MusicLibraryManager::tracksChanged);
     loadState();
 }
@@ -265,13 +264,19 @@ void MusicLibraryManager::startNextMetadataScan()
         }
         storeMetadata(item, metadata);
         setScanProgress(m_scanTotal, qMin(m_scanTotal, m_scanCompleted + 1));
-        // Publishing the whole library for every result repeatedly rebuilds
-        // thousands of JS objects. Coalesce updates while retaining live scan
-        // progress and publish the final result immediately.
+        // Every publish converts the whole library to JS again and the music
+        // view rebuilds its model: ~300 ms of GUI-thread work for 3,000
+        // tracks, recreating every visible card and closing the hover
+        // preview. A short interval kept the UI unusable for as long as a
+        // handful of newly added tracks were being probed. Scan progress stays
+        // live; intermediate results are published rarely (scaled with the
+        // library size, so a large first scan still fills in gradually) and
+        // a short scan only publishes its final result.
         if (m_scanQueue.isEmpty()) {
             m_trackNotifyTimer.stop();
             emit tracksChanged();
         } else if (!m_trackNotifyTimer.isActive()) {
+            m_trackNotifyTimer.setInterval(qBound(3000, int(m_tracks.size()), 15000));
             m_trackNotifyTimer.start();
         }
 
@@ -321,6 +326,11 @@ void MusicLibraryManager::pauseMetadataScan()
         return;
     setScanPaused(true);
     saveState();
+    // Show the tags read so far instead of waiting for the coalescing timer.
+    if (m_trackNotifyTimer.isActive()) {
+        m_trackNotifyTimer.stop();
+        emit tracksChanged();
+    }
 }
 
 void MusicLibraryManager::resumeMetadataScan()

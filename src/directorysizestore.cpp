@@ -126,6 +126,9 @@ public:
         // Independent readers must be able to restore cached child totals
         // while the serial writer is verifying a large parent tree.
         sql("PRAGMA journal_mode=WAL");
+        // A long warmup rewrites the same totals many times; without a limit
+        // the WAL file keeps its peak size (tens of MB for a ~1 MB index).
+        sql("PRAGMA journal_size_limit=4194304");
         mountBoundaries = directorySizeMountBoundaries();
         virtualRoots = { "/proc", "/sys", "/dev", "/run" };
         for (const auto& path : work.virtualRoots)
@@ -215,6 +218,7 @@ public:
                     sql("INSERT OR IGNORE INTO dirty_paths(path) VALUES(?)", { parent });
         }
         reconcileScopes();
+        repairRemovableMediaScopes();
         sql("INSERT INTO cache_info(key,value) VALUES('scope-accounting','2') "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value");
         epoch = QUuid::createUuid().toString(QUuid::Id128);
@@ -310,11 +314,86 @@ public:
         }
         return n;
     }
+    // udisks mounts removable drives below /run/media/<user>. /run itself is
+    // tmpfs, but those nested mounts are real filesystems: classifying them as
+    // virtual answered every request with "excluded", which the browser
+    // re-requested forever (a busy worker reopening the index several times a
+    // second for as long as a USB folder stayed open).
+    bool removableMedia(const QString& path) const
+    {
+        if (!within(path, QStringLiteral("/run/media")))
+            return false;
+        for (const auto& mount : mountBoundaries)
+            if (mount != QStringLiteral("/run/media") && within(mount, QStringLiteral("/run/media"))
+                && within(path, mount))
+                return true;
+        return false;
+    }
     int scopeFor(const QString& path, int previous = 0) const
     {
-        for (const auto& root : virtualRoots)
-            if (within(path, root)) return 2;
-        return mountBoundaries.contains(path) ? 1 : previous;
+        if (!removableMedia(path))
+            for (const auto& root : virtualRoots)
+                if (within(path, root)) return 2;
+        if (mountBoundaries.contains(path))
+            return 1;
+        // Scope 2 only ever comes from a virtual root. A record outside one
+        // that still carries it is stale (e.g. written while removable media
+        // below /run/media were still treated as virtual).
+        return previous == 2 ? 0 : previous;
+    }
+    // Older versions recorded directories on removable media as virtual
+    // (scope 2). verifyTree() never descends into such children and they
+    // contribute nothing to their parent, so Properties reported them as
+    // unavailable and the drive's total missed them. Repair each mounted drive
+    // once: reset the records, restore their contribution and re-verify.
+    void repairRemovableMediaScopes()
+    {
+        for (const auto& mount : mountBoundaries) {
+            if (!removableMedia(mount))
+                continue;
+            const Node volume = lookup(mount);
+            if (!volume.id)
+                continue;
+            const QString key = QStringLiteral("removable-scope:") + QString::number(volume.id);
+            auto done = sql("SELECT 1 FROM cache_info WHERE key=?", { key });
+            const bool repaired = done.next();
+            done.finish();
+            if (repaired)
+                continue;
+            QList<qint64> stale;
+            // Breadth-first, so a parent is repaired before its children and
+            // each child's contribution then reaches the volume total.
+            auto rows = sql("WITH RECURSIVE sub(id) AS (SELECT id FROM entries WHERE parent=? "
+                            "UNION ALL SELECT e.id FROM entries e JOIN sub s ON e.parent=s.id) "
+                            "SELECT s.id FROM sub s JOIN entries e ON e.id=s.id WHERE e.scope=2",
+                { volume.id });
+            while (rows.next())
+                stale.push_back(rows.value(0).toLongLong());
+            rows.finish();
+            for (const auto id : std::as_const(stale)) {
+                Node n = node(id);
+                if (n.scope != 2)
+                    continue;
+                const auto before = n.contribution();
+                sql("UPDATE entries SET scope=0 WHERE id=?", { id });
+                n.scope = 0;
+                propagate(n.parent, n.contribution() - before);
+                // A scan reuses a known, unchanged directory without descending
+                // into it. Mark the path up to the volume incomplete so the next
+                // request lists exactly these directories; complete siblings
+                // are still reused.
+                for (qint64 ancestor = n.parent; ancestor;) {
+                    const Node a = node(ancestor);
+                    if (!a.id)
+                        break;
+                    sql("UPDATE entries SET known=0 WHERE id=?", { ancestor });
+                    if (ancestor == volume.id || a.scope)
+                        break;
+                    ancestor = a.parent;
+                }
+            }
+            sql("INSERT OR REPLACE INTO cache_info(key,value) VALUES(?,'1')", { key });
+        }
     }
     void reconcileScopes()
     {
@@ -477,7 +556,9 @@ public:
         const bool foreground = work.demand && work.demand->load(std::memory_order_relaxed) > 0;
         if (!foreground) {
             if (work.ioBusy && work.ioBusy->load(std::memory_order_relaxed))
-                QThread::msleep(40);
+                QThread::msleep(work.backgroundWarmup ? 112 : 40);
+            else if (work.backgroundWarmup)
+                QThread::msleep(112); // unattended startup fill: ~1/8 of a core
             else
                 QThread::msleep(maintenance ? 48 : 16);
         }
@@ -1367,9 +1448,10 @@ public:
     // (Refresh, lost events) leaves this off and stats every file instead.
     bool reuseCached = true;
     QString verificationEpoch;
-    // Work nobody is looking at right now (startup fill, re-verification after
-    // lost events) runs at roughly a quarter of one core; a newly opened folder
-    // at about half; an open Properties dialog at full speed.
+    // The unattended startup fill of "/" runs at roughly an eighth of one
+    // core, other work nobody is looking at (re-verification after lost
+    // events) at about a quarter, a newly opened folder at about half and an
+    // open Properties dialog at full speed.
     bool maintenance = false;
     qint64 budget = 0;
     int batch = 0;

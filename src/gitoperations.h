@@ -19,6 +19,7 @@ class GitOperations : public QObject {
     Q_PROPERTY(QVariantList upstreamTargets READ upstreamTargets NOTIFY detailsChanged)
     Q_PROPERTY(QVariantList tags READ tags NOTIFY detailsChanged)
     Q_PROPERTY(QVariantMap tagInfo READ tagInfo NOTIFY detailsChanged)
+    Q_PROPERTY(QVariantMap outgoing READ outgoing NOTIFY detailsChanged)
     Q_PROPERTY(QVariantList operationSteps READ operationSteps NOTIFY changed)
     Q_PROPERTY(QString detailText READ detailText NOTIFY detailsChanged)
     Q_PROPERTY(QString patchPreview READ patchPreview NOTIFY detailsChanged)
@@ -38,6 +39,7 @@ public:
     QVariantList upstreamTargets() const;
     QVariantList tags() const;
     QVariantMap tagInfo() const;
+    QVariantMap outgoing() const;
     QVariantList operationSteps() const;
     QString detailText() const;
     QString patchPreview() const;
@@ -51,11 +53,16 @@ public:
     Q_INVOKABLE void loadDiff(bool compareUpstream = false);
     Q_INVOKABLE void loadUpstreams();
     Q_INVOKABLE void loadTags();
+    Q_INVOKABLE void loadOutgoing();
     Q_INVOKABLE void clearResult();
     Q_INVOKABLE void synchronize();
     Q_INVOKABLE void fetch();
     Q_INVOKABLE void pull();
-    Q_INVOKABLE void push();
+    // expectedHead pins the reviewed commit list: Push refuses if HEAD moved.
+    Q_INVOKABLE void push(const QString& expectedHead = {});
+    // Removes target and every newer unpushed commit from the branch. Only the
+    // branch ref moves; the index and working tree keep all of their changes.
+    Q_INVOKABLE void undoCommits(const QString& target, const QString& expectedHead);
     Q_INVOKABLE void commit(const QStringList& selectedIds, const QString& message, bool pushAfter = false, const QString& tag = {});
     Q_INVOKABLE void createTag(const QString& name, bool pushRemote = false);
     Q_INVOKABLE void pushTag(const QString& name);

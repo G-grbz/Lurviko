@@ -161,6 +161,13 @@ Rectangle {
         onClosed: { root.updateGitContext(); if (!contextGit.busy) contextGit.setContext("") }
     }
     signal requestNewTab(string location)
+    // Open Lurviko's embedded terminal panel in a local folder.
+    signal requestEmbeddedTerminal(string path)
+    // Embedded terminal put away while a program runs in it: the status bar
+    // shows a badge that brings it back.
+    property bool terminalMinimized: false
+    property var terminalPrograms: []
+    signal terminalRestoreRequested()
     signal requestRevealInNewTab(string location, string itemUrl)
     signal viewportScrollChanged(string location, real offset)
     signal navigationAboutToStart(string location, var viewState)
@@ -362,9 +369,10 @@ Rectangle {
     property string musicYearFilter: ""
     onMusicGenreFilterChanged: musicGenreCombo.syncSelection()
     onMusicYearFilterChanged: musicYearCombo.syncSelection()
+    // Reading libraryManager.tracks converts the whole native list to JS.
+    // Reuse the music view's copy instead of converting it a second time.
     readonly property var musicLibraryTracks: root.visible && root.categoryKey === "music"
-                                              && root.musicPlayer && root.musicPlayer.libraryManager
-                                              ? root.musicPlayer.libraryManager.tracks : []
+                                              ? (musicLibraryView.allTracks || []) : []
     readonly property var musicTabLabels: lang.language === "tr"
                                           ? ["Parçalar", "Albümler", "Sanatçılar", "Favoriler", "Çalma listeleri", "Son dinlenenler", "En çok dinlenenler", "İstatistikler"]
                                           : ["Tracks", "Albums", "Artists", "Favorites", "Playlists", "Recently played", "Most played", "Statistics"]
@@ -414,6 +422,11 @@ Rectangle {
     // admin:/// is the same local filesystem: the footer size uses the shared
     // size index for it too. Local-only actions keep using currentLocationIsLocal.
     readonly property bool currentLocationHasLocalSize: currentLocationIsLocal || directory.location.startsWith("admin:")
+    // Removable drives (udisks mounts below /run/media) are not sized in the
+    // footer: opening a USB folder must not walk the whole drive in the
+    // background. Properties still sizes exactly what the user selected.
+    readonly property bool currentLocationHasFooterSize: currentLocationHasLocalSize
+            && !(normalizedLocalPath(directory.location) + "/").startsWith("/run/media/")
     readonly property bool selectedCanCreateLink: selectedCount === 1
                                                  && selectedUrl.startsWith("file://")
                                                  && selectedLocalPath.startsWith("/")
@@ -822,9 +835,14 @@ Rectangle {
         onTriggered: {
             if (directory.loading)
                 return
-            root.groupedCategoryFiles = root.categoryGroupedFilesForView(false)
-            if (root.categoryKey === "music" && root.musicPlayer && root.musicPlayer.libraryManager)
-                root.musicPlayer.libraryManager.setItems(root.categoryGroupedFilesForView(true))
+            const files = root.categoryGroupedFilesForView(false)
+            root.groupedCategoryFiles = files
+            if (root.categoryKey === "music" && root.musicPlayer && root.musicPlayer.libraryManager) {
+                // Without an active search both lists are identical; building
+                // the 3,000+ row list twice cost ~120 ms per reload.
+                const searching = root.searchVisible && searchInput.text.trim().length > 0
+                root.musicPlayer.libraryManager.setItems(searching ? root.categoryGroupedFilesForView(true) : files)
+            }
         }
     }
 
@@ -1329,9 +1347,14 @@ Rectangle {
                 || !PreviewSettings.allows(localPath, String(suffix || ""), String(mimeType || ""), Number(size || 0),
                                            root.mediaCategoryPreviews))
             return ""
-        let stamp = thumbnailRevision
+        // previewRevision already identifies this file's content (mtime/size,
+        // or the settled identity of a video). The pane-wide revision must not
+        // be part of that URL: category views reset their model on every
+        // change, and bumping it re-decoded every preview in the view each
+        // time a single download grew or a new file appeared.
         if (previewRevision)
-            return "image://gfilethumb/" + encodeURIComponent(localPath) + "|" + stamp + "-" + previewRevision
+            return "image://gfilethumb/" + encodeURIComponent(localPath) + "|r-" + previewRevision
+        let stamp = thumbnailRevision
         if (modified) {
             if (modified.getTime)
                 stamp += "-" + modified.getTime()
@@ -1494,6 +1517,23 @@ Rectangle {
 
     function adjustIconSize(delta) {
         root.setActiveIconSize(root.activeIconSize + delta)
+    }
+
+    // Context-menu terminal: Lurviko's own panel by default, the user's
+    // terminal application while Shift is held (or in builds without it).
+    readonly property bool externalTerminalMode: fileOps.shiftPressed || !TerminalSupport.available
+    function terminalMenuText() {
+        return root.externalTerminalMode
+            ? (lang.language === "tr" ? "Harici terminalde aç" : "Open in External Terminal")
+            : (lang.language === "tr" ? "Terminalde aç" : "Open in Terminal")
+    }
+    function openTerminalFromMenu(location) {
+        const external = root.externalTerminalMode
+        root.closeContextMenus()
+        if (external)
+            fileOps.openTerminal(location)
+        else
+            root.requestEmbeddedTerminal(location)
     }
 
     function openTerminalHere() {
@@ -4131,11 +4171,19 @@ Rectangle {
         }
     }
     property bool directorySizeNeedsRefresh: true
+    // "excluded", "denied" and "error" are final answers just like a ready
+    // total. Treating them as "not ready yet" re-requested the same folder
+    // after every finished job: an endless worker loop that kept the CPU and
+    // GPU busy while such a folder (e.g. a USB drive) was open. "unavailable"
+    // is not final: a folder not indexed yet reports it before its first scan.
+    readonly property bool directorySizeSettled: !directoryProperties.calculating
+            && (directoryProperties.statsReady
+                || ["excluded", "denied", "error"].indexOf(directoryProperties.statsState) >= 0)
     function scheduleDirectorySize(changed) {
         if (changed) directorySizeNeedsRefresh = true
         // A picker runs in its own process; it must not write the shared
         // directory-size database the browser window owns.
-        if (!root.visible || !root.currentLocationHasLocalSize || directory.searchActive || root.pickerMode) {
+        if (!root.visible || !root.currentLocationHasFooterSize || directory.searchActive || root.pickerMode) {
             directorySizeTimer.stop()
             if (directoryProperties.calculating || directoryProperties.statsReady) directoryProperties.cancelInspection()
             return
@@ -4143,14 +4191,14 @@ Rectangle {
         // Restore existing shared results immediately. A worker remains needed
         // only while another visible consumer still requests its directory.
         if (directoryProperties.calculating) return
-        if ((!directoryProperties.statsReady
+        if ((!root.directorySizeSettled
                 || !root.locationsEquivalent(directoryProperties.path, root.sizeLocation(directory.location)))
                 && directoryProperties.restoreCachedStats(directory.location)) {
             directorySizeNeedsRefresh = directoryProperties.calculating
             directorySizeTimer.stop()
             return
         }
-        if (!directorySizeNeedsRefresh && directoryProperties.statsReady
+        if (!directorySizeNeedsRefresh && root.directorySizeSettled
                 && root.locationsEquivalent(directoryProperties.path, root.sizeLocation(directory.location))) return
         directorySizeTimer.restart()
     }
@@ -4159,7 +4207,7 @@ Rectangle {
         interval: 350
         onTriggered: {
             if (root.transferIoBusy) { directorySizeTimer.restart(); return }
-            if (root.visible && root.currentLocationHasLocalSize && !directory.searchActive && !directory.loading
+            if (root.visible && root.currentLocationHasFooterSize && !directory.searchActive && !directory.loading
                     && !root.pickerMode) {
                 root.directorySizeNeedsRefresh = false
                 directoryProperties.inspectCached(directory.location)
@@ -7322,7 +7370,7 @@ Rectangle {
                     }
                     GText {
                         objectName: "directorySizeLabel"
-                        visible: root.currentLocationHasLocalSize && !directory.searchActive && !root.pickerMode
+                        visible: root.currentLocationHasFooterSize && !directory.searchActive && !root.pickerMode
                         readonly property bool ready: directoryProperties.statsReady
                                 && directoryProperties.statsState !== "cached"
                                 && root.locationsEquivalent(directoryProperties.path, root.sizeLocation(directory.location))
@@ -7362,6 +7410,21 @@ Rectangle {
                                     : (lang.language === "tr" ? "Alt klasörler ve gizli dosyalar dahil toplam boyut; bağlantılar, bağlı hacimler ve sanal dosya sistemleri ayrı tutulur."
                                                              : "Total size including subfolders and hidden files; symbolic links, mounted volumes and virtual filesystems are kept separate.")
                         }
+                    }
+                }
+                GToolButton {
+                    objectName: "terminalMinimizedBadge"
+                    visible: root.navigationVisible && root.terminalMinimized
+                    implicitWidth: Math.max(48, implicitContentWidth + leftPadding + rightPadding); implicitHeight: 24
+                    leftPadding: 6; rightPadding: 6; topPadding: 2; bottomPadding: 2
+                    text: root.terminalPrograms.join(", ")
+                    basePixelSize: 10
+                    icon.width: 13; icon.height: 13
+                    icon.source: AppTheme.icon("menu-terminal.svg")
+                    primary: true
+                    onClicked: root.terminalRestoreRequested()
+                    GToolTip {
+                        text: lang.language === "tr" ? "Terminali göster" : "Show the terminal"
                     }
                 }
                 GToolButton {
@@ -7934,11 +7997,12 @@ Rectangle {
             }
         }
         GMenuItem {
-            icon.name: "utilities-terminal"
-            text: lang.language === "tr" ? "Terminali burada aç" : "Open Terminal Here"
+            objectName: "breadcrumbOpenTerminalAction"
+            icon.source: AppTheme.icon(root.externalTerminalMode ? "terminal-external.svg" : "menu-terminal.svg")
+            text: root.terminalMenuText()
             enabled: root.breadcrumbContextLocation.startsWith("/")
                      || root.breadcrumbContextLocation.startsWith("file://")
-            onTriggered: fileOps.openTerminal(root.breadcrumbContextLocation)
+            onTriggered: root.openTerminalFromMenu(root.breadcrumbContextLocation)
         }
     }
 
@@ -8134,6 +8198,15 @@ Rectangle {
                 for (let i = 0; i < folders.length; ++i)
                     root.requestNewTab(folders[i])
             }
+        }
+
+        GMenuItem {
+            objectName: "contextOpenTerminalAction"
+            icon.source: AppTheme.icon(root.externalTerminalMode ? "terminal-external.svg" : "menu-terminal.svg")
+            visible: root.itemMenuLive && root.selectedCount === 1 && root.selectedIsDir
+                     && !root.selectedIsCloud && root.selectedLocalPath.length > 0
+            text: root.terminalMenuText()
+            onTriggered: root.openTerminalFromMenu(root.selectedLocalPath)
         }
 
         GMenu {
@@ -8748,6 +8821,14 @@ Rectangle {
             }
         }
 
+        GMenuItem {
+            objectName: "backgroundOpenTerminalAction"
+            icon.source: AppTheme.icon(root.externalTerminalMode ? "terminal-external.svg" : "menu-terminal.svg")
+            visible: root.currentLocationIsLocal && !root.isCategoryLocation
+            text: root.terminalMenuText()
+            shortcutAction: root.externalTerminalMode ? "terminal" : "terminal_panel"
+            onTriggered: root.openTerminalFromMenu(directory.location)
+        }
         GMenuSeparator {}
         GMenuItem { icon.name: "edit-select-all"; text: lang.t("select_all"); shortcutAction: "select_all"; onTriggered: root.selectAll() }
         GMenuItem { icon.name: "edit-select-none"; text: lang.t("clear_selection"); shortcutAction: "clear_selection"; enabled: root.selectedCount > 0; onTriggered: root.clearSelection() }

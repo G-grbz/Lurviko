@@ -81,6 +81,7 @@ private:
     void restoreGoogleSession();
     void restoreOneDriveSession();
     bool ensureWallet();
+    void openWallet();
     void queueWalletChange(const QString &key, const QString &value);
     void flushWalletChanges();
     void loadGoogleSecretsFromWallet();

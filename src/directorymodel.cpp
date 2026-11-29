@@ -115,7 +115,7 @@ QString videoMetadataCachePath()
 {
     const QString base = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
     QDir().mkpath(base);
-    return QDir(base).filePath(QStringLiteral("video-metadata-v1.json"));
+    return QDir(base).filePath(QStringLiteral("video-metadata-v2.json"));
 }
 
 QString videoMetadataKey(const QString &path, qint64 size, qint64 modifiedMs)
@@ -2220,7 +2220,11 @@ void DirectoryModel::reconcileLocalEntries(QVector<Entry> target)
                 if (found == currentRows.cend())
                     continue;
                 const Entry &current = m_items.at(found.value());
-                if (desired.videoInfo.isEmpty())
+                // Metadata probed while the file was still being written (an
+                // MKV mux reports e.g. 23.81 instead of 23.976 FPS) must not
+                // survive the change; it is probed again once the file settles.
+                if (desired.videoInfo.isEmpty() && current.size == desired.size
+                        && current.modified == desired.modified)
                     desired.videoInfo = current.videoInfo;
                 if (isVideoEntry(desired.mimeType, desired.suffix)) {
                     desired.previewRevision = current.previewRevision.isEmpty()
@@ -2286,8 +2290,11 @@ void DirectoryModel::reconcileLocalEntries(QVector<Entry> target)
             if (current.size != desired.size || current.modified != desired.modified)
                 schedulePreviewSettlement(desired.localPath);
         }
-        // Keep already-probed video metadata across watcher refreshes.
-        if (desired.videoInfo.isEmpty())
+        // Keep already-probed video metadata across watcher refreshes, but not
+        // across a content change: a probe of a file still being written gives
+        // wrong FPS/duration. It is probed again once the file settles.
+        if (desired.videoInfo.isEmpty() && current.size == desired.size
+                && current.modified == desired.modified)
             desired.videoInfo = current.videoInfo;
 
         QList<int> changedRoles;
@@ -2485,9 +2492,14 @@ void DirectoryModel::settleVideoPreviews()
             continue;
         }
         const QString revision = QString::number(entry.modified.toMSecsSinceEpoch()) + '-' + QString::number(entry.size);
-        if (entry.previewRevision == revision) continue;
-        entry.previewRevision = revision;
-        emit dataChanged(index(row, 0), index(row, 0), {PreviewRevisionRole});
+        if (entry.previewRevision != revision) {
+            entry.previewRevision = revision;
+            emit dataChanged(index(row, 0), index(row, 0), {PreviewRevisionRole});
+        }
+        // Delegates asked for metadata while the file was being written and
+        // were deferred; read it now from the completed file.
+        if (entry.videoInfo.isEmpty())
+            requestVideoMetadata(row);
     }
 }
 
@@ -2937,6 +2949,16 @@ void DirectoryModel::requestVideoMetadata(int row)
             || !isVideoEntry(entry.mimeType, entry.suffix)
             || m_videoProbePending.contains(entry.localPath))
         return;
+    // A file that is still being written (download, copy, mkvmerge output)
+    // has no final frame rate or duration yet. settleVideoPreviews() requests
+    // the metadata again once it has stopped changing.
+    if (m_pendingPreviewPaths.contains(entry.localPath))
+        return;
+    if (entry.modified.isValid()
+            && qAbs(entry.modified.msecsTo(QDateTime::currentDateTime())) < m_previewSettleTimer.interval()) {
+        schedulePreviewSettlement(entry.localPath);
+        return;
+    }
 
     QString cached;
     if (cachedVideoMetadata(entry.localPath, entry.size,
@@ -2978,14 +3000,35 @@ void DirectoryModel::startNextVideoProbe(int generation)
             double fps = 0.0;
             if (!streams.isEmpty()) {
                 const QJsonObject stream = streams.first().toObject();
-                QString rate = stream.value(QStringLiteral("avg_frame_rate")).toString();
-                if (rate.isEmpty() || rate == QStringLiteral("0/0"))
-                    rate = stream.value(QStringLiteral("r_frame_rate")).toString();
-                const QStringList parts = rate.split(QLatin1Char('/'));
-                if (parts.size() == 2 && parts.at(1).toDouble() != 0.0)
-                    fps = parts.at(0).toDouble() / parts.at(1).toDouble();
-                else
-                    fps = rate.toDouble();
+                // Matroska stores frame timing in 1 ms steps, so ffprobe reports
+                // 23.976 FPS content as 500/21 (23.81). mkvmerge's statistics
+                // tags (written when muxing finishes) give the exact average.
+                qint64 frames = 0;
+                double taggedSeconds = 0.0;
+                const QJsonObject tags = stream.value(QStringLiteral("tags")).toObject();
+                for (auto it = tags.constBegin(); it != tags.constEnd(); ++it) {
+                    const QString key = it.key().toUpper();
+                    if (key == QStringLiteral("NUMBER_OF_FRAMES") || key.startsWith(QStringLiteral("NUMBER_OF_FRAMES-")))
+                        frames = it.value().toString().toLongLong();
+                    else if (key == QStringLiteral("DURATION") || key.startsWith(QStringLiteral("DURATION-"))) {
+                        const QStringList hms = it.value().toString().split(QLatin1Char(':'));
+                        if (hms.size() == 3)
+                            taggedSeconds = hms.at(0).toDouble() * 3600.0 + hms.at(1).toDouble() * 60.0
+                                + hms.at(2).toDouble();
+                    }
+                }
+                if (frames > 0 && taggedSeconds > 0.0) {
+                    fps = double(frames) / taggedSeconds;
+                } else {
+                    QString rate = stream.value(QStringLiteral("avg_frame_rate")).toString();
+                    if (rate.isEmpty() || rate == QStringLiteral("0/0"))
+                        rate = stream.value(QStringLiteral("r_frame_rate")).toString();
+                    const QStringList parts = rate.split(QLatin1Char('/'));
+                    if (parts.size() == 2 && parts.at(1).toDouble() != 0.0)
+                        fps = parts.at(0).toDouble() / parts.at(1).toDouble();
+                    else
+                        fps = rate.toDouble();
+                }
             }
 
             const double durationSeconds = root.value(QStringLiteral("format")).toObject()
@@ -3013,11 +3056,17 @@ void DirectoryModel::startNextVideoProbe(int generation)
             m_activeVideoProbe.clear();
         m_videoProbePending.remove(localPath);
         probe->deleteLater();
-        if (generation == m_videoProbeGeneration) {
+        const QFileInfo after(localPath);
+        const bool unchanged = after.size() == sourceSize
+            && after.lastModified().toMSecsSinceEpoch() == sourceModifiedMs;
+        if (generation == m_videoProbeGeneration && unchanged) {
             // Empty is a valid cached result too: corrupt/video-less files must
             // not start a fresh ffprobe every time their delegate becomes visible.
             storeVideoMetadata(localPath, sourceSize, sourceModifiedMs, videoInfo);
             applyVideoMetadata(localPath, videoInfo, generation);
+        } else if (generation == m_videoProbeGeneration) {
+            // Written to while probed: the result describes a partial file.
+            schedulePreviewSettlement(localPath);
         }
         startNextVideoProbe(generation);
     });
@@ -3025,7 +3074,7 @@ void DirectoryModel::startNextVideoProbe(int generation)
                  {QStringLiteral("-v"), QStringLiteral("error"),
                   QStringLiteral("-select_streams"), QStringLiteral("v:0"),
                   QStringLiteral("-show_entries"),
-                  QStringLiteral("stream=avg_frame_rate,r_frame_rate:format=duration"),
+                  QStringLiteral("stream=avg_frame_rate,r_frame_rate:stream_tags:format=duration"),
                   QStringLiteral("-of"), QStringLiteral("json"), localPath});
 }
 

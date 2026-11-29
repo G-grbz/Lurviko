@@ -18,7 +18,7 @@ for test in \
     tests/run-archive-progress-tests.py tests/run-archive-drop-tests.py tests/run-vault-tests.py \
     tests/test-vault-recovery-tool.py tests/run-branding-tests.py tests/run-chapter-tests.py \
     tests/run-tmdb-tests.py tests/run-qml-tests.py tests/run-music-presentation-tests.py \
-    tests/run-system-icon-tests.py tests/run-folder-icon-tests.py tests/run-thumbnail-tests.py; do
+    tests/run-system-icon-tests.py tests/run-folder-icon-tests.py tests/run-thumbnail-tests.py tests/run-terminal-tests.py; do
   echo "::group::$test"
   python3 "$test"
   echo "::endgroup::"
