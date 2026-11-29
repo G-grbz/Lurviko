@@ -68,6 +68,8 @@ private slots:
         // has been removed or is being rearmed.
         index->setWatchedDirectories(&visible, {});
         QTRY_COMPARE_WITH_TIMEOUT(index->activeWatchCount(), 0, 5000);
+        // The native watch is armed on its own thread.
+        QTRY_VERIFY_WITH_TIMEOUT(visible.nativeDirectories().contains(root), 5000);
         QSignalSpy changes(&visible, &DirectoryWatchSubscription::directoryChanged);
         write(root + "/mkvtoolnix-output.mkv", 37);
         QTRY_VERIFY_WITH_TIMEOUT(changes.count() > 0, 5000);

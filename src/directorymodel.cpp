@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <utility>
 
+#include <cerrno>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -46,11 +47,17 @@ namespace {
 
 // Cheap metadata-only fallback for a missing directoryChanged notification.
 // No directory enumeration and no recursive size scan is done here.
-QString localDirectoryStamp(const QString &path)
+QString localDirectoryStamp(const QString &path, int *error = nullptr)
 {
     struct stat st {};
-    if (::stat(QFile::encodeName(path).constData(), &st) != 0 || !S_ISDIR(st.st_mode))
+    if (::stat(QFile::encodeName(path).constData(), &st) != 0) {
+        if (error) *error = errno;
         return {};
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (error) *error = ENOTDIR;
+        return {};
+    }
     return QStringLiteral("%1:%2:%3:%4:%5:%6")
         .arg(static_cast<qulonglong>(st.st_dev))
         .arg(static_cast<qulonglong>(st.st_ino))
@@ -58,6 +65,32 @@ QString localDirectoryStamp(const QString &path)
         .arg(static_cast<qlonglong>(st.st_mtim.tv_nsec))
         .arg(static_cast<qlonglong>(st.st_ctim.tv_sec))
         .arg(static_cast<qlonglong>(st.st_ctim.tv_nsec));
+}
+
+// Why a folder could not be opened, for the message shown in its place.
+// Kept to a few user-facing categories; each string is in LanguageManager.
+QString unavailableFolderMessage(int error)
+{
+    switch (error) {
+    case EACCES:
+    case EPERM:
+        return QStringLiteral("Cannot read this folder's contents. Check its read and folder access permissions.");
+    case EHOSTDOWN:
+    case EHOSTUNREACH:
+    case ENETDOWN:
+    case ENETUNREACH:
+    case ETIMEDOUT:
+    case ECONNREFUSED:
+    case ECONNRESET:
+    case ECONNABORTED:
+    case ENOTCONN:
+    case ESTALE:
+        return QStringLiteral("The network location is not reachable. The server is not responding.");
+    case EIO:
+        return QStringLiteral("The folder could not be read because of an input/output error.");
+    default:
+        return QStringLiteral("Folder does not exist.");
+    }
 }
 
 struct LocalLinkMetadata {
@@ -2000,6 +2033,13 @@ void DirectoryModel::loadLocal(bool incremental)
         if (generation != m_localGeneration)
             return;
         m_runningLocalGeneration = 0;
+        if (!m_lastObservedDirectoryStampKnown) {
+            // Stamp taken before readdir: anything changing during the listing
+            // differs from it. An empty stamp (folder unreachable) lets the
+            // freshness check reload once the folder comes back.
+            m_lastObservedDirectoryStamp = result.directoryStamp;
+            m_lastObservedDirectoryStampKnown = true;
+        }
         // Changes seen while listing get one more (coalesced) pass.
         if (std::exchange(m_localReloadPending, false))
             requestRefresh();
@@ -2041,11 +2081,16 @@ void DirectoryModel::loadLocal(bool incremental)
     watcher->setFuture(QtConcurrent::run([requestedPath, showHidden, collectFolderDetails, collectFolderPreviews,
                                           entryFilter]() -> LocalLoadResult {
         LocalLoadResult result;
-        QDir dir(requestedPath);
-        if (!dir.exists()) {
-            result.error = QStringLiteral("Folder does not exist.");
+        // One stat serves as the freshness baseline and the existence check:
+        // on an unreachable network share every such call costs the full
+        // kernel timeout before the error can be shown.
+        int statError = 0;
+        result.directoryStamp = localDirectoryStamp(requestedPath, &statError);
+        if (result.directoryStamp.isEmpty()) {
+            result.error = unavailableFolderMessage(statError);
             return result;
         }
+        QDir dir(requestedPath);
         result.absolutePath = dir.absolutePath();
 
         // readdir can return names without directory search permission, but
@@ -2351,8 +2396,11 @@ void DirectoryModel::watchLocalDirectory(const QString &path)
         m_localWatcher.addPath(cleanPath);
     }
     if (m_lastObservedDirectoryPath != cleanPath) {
+        // The baseline stamp is taken by the listing worker: a stat here can
+        // block the GUI thread for minutes on an unreachable network share.
         m_lastObservedDirectoryPath = cleanPath;
-        m_lastObservedDirectoryStamp = localDirectoryStamp(cleanPath);
+        m_lastObservedDirectoryStamp.clear();
+        m_lastObservedDirectoryStampKnown = false;
     }
 }
 
@@ -2362,22 +2410,48 @@ void DirectoryModel::checkLocalDirectoryFreshness()
         || !m_searchQuery.isEmpty() || !m_activeSearchSessionId.isEmpty()
         || QGuiApplication::applicationState() != Qt::ApplicationActive)
         return;
+    // A probe stuck on an unreachable mount must not be joined by another one
+    // every tick; the next tick after it returns checks again.
+    if (m_freshnessProbeRunning)
+        return;
     const QString path = QDir::cleanPath(m_location.toLocalFile());
     // A backend can silently lose the native watch; ensure it is present.
     m_localWatcher.ensureNativeWatches();
-    const QString current = localDirectoryStamp(path);
-    if (current.isEmpty()) return;
-    if (m_lastObservedDirectoryPath != path) {
-        m_lastObservedDirectoryPath = path;
+
+    // stat() on a network mount whose server is gone blocks until the kernel
+    // gives up. Probe on a dedicated pool so neither the GUI thread nor the
+    // global pool (directory listings) is held hostage by a dead share.
+    static QThreadPool *probePool = [] {
+        // Deliberately unparented: ~QThreadPool waits for its threads, and
+        // one may still be stuck on a dead mount when the app quits.
+        auto *pool = new QThreadPool;
+        pool->setMaxThreadCount(4);
+        pool->setExpiryTimeout(10000);
+        return pool;
+    }();
+    m_freshnessProbeRunning = true;
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, path]() {
+        const QString current = watcher->result();
+        watcher->deleteLater();
+        m_freshnessProbeRunning = false;
+        if (!m_location.isLocalFile() || QDir::cleanPath(m_location.toLocalFile()) != path)
+            return;
+        if (current.isEmpty()) return;
+        if (m_lastObservedDirectoryPath != path || !m_lastObservedDirectoryStampKnown) {
+            m_lastObservedDirectoryPath = path;
+            m_lastObservedDirectoryStamp = current;
+            m_lastObservedDirectoryStampKnown = true;
+            return; // initial load already enumerates this directory
+        }
+        if (m_lastObservedDirectoryStamp == current) return;
         m_lastObservedDirectoryStamp = current;
-        return; // initial load already enumerates this directory
-    }
-    if (m_lastObservedDirectoryStamp == current) return;
-    m_lastObservedDirectoryStamp = current;
-    if (auto *sizes = DirectorySizeIndex::existing())
-        sizes->observeDirectory(path);
-    if (!m_localRefreshTimer.isActive() && !m_loading)
-        m_localRefreshTimer.start(160);
+        if (auto *sizes = DirectorySizeIndex::existing())
+            sizes->observeDirectory(path);
+        if (!m_localRefreshTimer.isActive() && !m_loading)
+            m_localRefreshTimer.start(160);
+    });
+    watcher->setFuture(QtConcurrent::run(probePool, [path] { return localDirectoryStamp(path); }));
 }
 
 void DirectoryModel::watchLocalFiles(const QVector<Entry> &)

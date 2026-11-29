@@ -273,6 +273,7 @@ private:
         QString error;
         qint64 storageTotalBytes = 0;
         qint64 storageAvailableBytes = 0;
+        QString directoryStamp;
     };
 
     void refreshInternal(bool preserveView);
@@ -380,6 +381,8 @@ private:
     QTimer m_localDirectoryHealthTimer;
     QString m_lastObservedDirectoryPath;
     QString m_lastObservedDirectoryStamp;
+    bool m_lastObservedDirectoryStampKnown = false;
+    bool m_freshnessProbeRunning = false;
     QTimer m_localMetadataTimer;
     QTimer m_localWatchInstallTimer;
     QTimer m_previewSettleTimer;
