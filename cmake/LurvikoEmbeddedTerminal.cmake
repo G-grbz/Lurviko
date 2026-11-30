@@ -17,7 +17,9 @@
 #   3. zig on PATH
 #
 # Offline builds: pass -DFETCHCONTENT_SOURCE_DIR_GHOSTTY=/path/to/ghostty
-# (an unpacked vt-${LURVIKO_GHOSTTY_VT_VERSION} source tree).
+# (an unpacked vt-${LURVIKO_GHOSTTY_VT_VERSION} source tree). Zig then uses
+# its existing package cache unless FETCHCONTENT_SOURCE_DIR_GHOSTTY_VT_DEPS
+# points to the unpacked Ghostty dependencies archive.
 
 set(LURVIKO_EMBEDDED_TERMINAL "AUTO" CACHE STRING
     "Build the embedded terminal panel (libghostty-vt): AUTO, ON or OFF")
@@ -25,6 +27,7 @@ set_property(CACHE LURVIKO_EMBEDDED_TERMINAL PROPERTY STRINGS AUTO ON OFF)
 
 set(LURVIKO_GHOSTTY_VT_VERSION "1.0.2")
 set(LURVIKO_GHOSTTY_VT_SHA256 "c5c138c4a5673999b6678a4c7b48791c195ea86376cbb2221460a826eeaa16fc")
+set(LURVIKO_GHOSTTY_VT_DEPS_SHA256 "c56156dbea82fdf71f13bf0d704cdf4393b6a04208d7f9691e0d7f60c7f9ca4d")
 # libghostty-vt ${LURVIKO_GHOSTTY_VT_VERSION} declares minimum_zig_version 0.17.0.
 set(LURVIKO_ZIG_REQUIRED_SERIES "0.17")
 set(LURVIKO_ZIG_PINNED_VERSION "0.17.1")
@@ -85,10 +88,22 @@ string(TOUPPER "${CMAKE_BUILD_TYPE}" _lurviko_bt)
 if(NOT _lurviko_bt MATCHES "^(RELEASE|MINSIZEREL|RELWITHDEBINFO)$")
     list(APPEND _lurviko_zig_flags "-Doptimize=ReleaseFast")
 endif()
+
+include(FetchContent)
+# Fetch the pinned package sources before running Zig so its build does not
+# have to download lazy dependencies from the network.
+if(NOT FETCHCONTENT_SOURCE_DIR_GHOSTTY OR FETCHCONTENT_SOURCE_DIR_GHOSTTY_VT_DEPS)
+    FetchContent_Declare(ghostty_vt_deps
+        URL "https://release.files.ghostty.org/libghostty-vt/${LURVIKO_GHOSTTY_VT_VERSION}/libghostty-vt-${LURVIKO_GHOSTTY_VT_VERSION}-deps.tar.gz"
+        URL_HASH "SHA256=${LURVIKO_GHOSTTY_VT_DEPS_SHA256}"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(ghostty_vt_deps)
+    list(APPEND _lurviko_zig_flags "--system" "${ghostty_vt_deps_SOURCE_DIR}")
+endif()
 set(GHOSTTY_ZIG_BUILD_FLAGS "${_lurviko_zig_flags}" CACHE STRING
     "Additional flags passed to zig build for libghostty-vt" FORCE)
 
-include(FetchContent)
 FetchContent_Declare(ghostty
     URL "https://github.com/ghostty-org/ghostty/archive/refs/tags/vt-${LURVIKO_GHOSTTY_VT_VERSION}.tar.gz"
     URL_HASH "SHA256=${LURVIKO_GHOSTTY_VT_SHA256}"
