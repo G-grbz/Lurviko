@@ -193,6 +193,25 @@ public:
                 "OR substr(?,1,length(path)+1)=path||'/' OR substr(path,1,?)=?",
                 {path, path, path.size()+1, path+'/' });
         }
+        {
+            // Totals cached before sparse-aware accounting summed logical
+            // sizes, so a folder holding VM images could report terabytes on
+            // a far smaller disk. Hint every file record large enough to
+            // matter (>= 16 MiB keeps the hint list far below its overflow
+            // budget); requests then reconcile them through the normal
+            // dirty-path pass, which re-stats lazily per visible directory.
+            auto done = sql("SELECT 1 FROM cache_info WHERE key='sparse-accounting'");
+            const bool migrated = done.next();
+            done.finish();
+            if (!migrated) {
+                sql("WITH RECURSIVE tree(id,path) AS (SELECT id,'' FROM entries WHERE id=1 "
+                    "UNION ALL SELECT e.id,tree.path||'/'||e.name FROM entries e JOIN tree ON e.parent=tree.id "
+                    "WHERE e.kind=1 OR (e.kind=2 AND e.bytes>=16777216)) "
+                    "INSERT OR IGNORE INTO dirty_paths(path) "
+                    "SELECT tree.path FROM tree JOIN entries x ON x.id=tree.id WHERE x.kind=2");
+                sql("INSERT OR REPLACE INTO cache_info(key,value) VALUES('sparse-accounting','1')");
+            }
+        }
         // Same budget as the in-memory hints (DirectorySizeIndex): reconciling
         // tens of thousands of named directories is still far cheaper than a
         // full verification walk of every cached tree.
@@ -449,7 +468,7 @@ public:
         }
         if (!old.id) {
             exec(insert,
-                { parent, name, kind, kind == 2 ? qint64(info.st_size) : 0, kind == 2 ? 1 : 0,
+                { parent, name, kind, kind == 2 ? qint64(directorySizeFileBytes(info)) : 0, kind == 2 ? 1 : 0,
                     kind == 1 ? 1 : 0, kind != 1, device(info), inode(info), stamp(info.st_mtim),
                     stamp(info.st_ctim), seen ? epoch : QString(), scope });
             Node n;
@@ -459,7 +478,7 @@ public:
             n.name = name;
             n.kind = kind;
             n.scope = scope;
-            n.totals = { kind == 2 ? qint64(info.st_size) : 0, kind == 2 ? 1 : 0, 0, kind == 1 ? 1 : 0 };
+            n.totals = { kind == 2 ? qint64(directorySizeFileBytes(info)) : 0, kind == 2 ? 1 : 0, 0, kind == 1 ? 1 : 0 };
             n.known = kind != 1;
             n.device = device(info);
             n.inode = inode(info);
@@ -471,22 +490,22 @@ public:
             { device(info), inode(info), stamp(info.st_mtim), stamp(info.st_ctim), seen ? epoch : QString(), scope,
                 old.id });
         update.finish();
-        if (kind == 2 && old.totals.bytes != info.st_size)
-            sql("UPDATE entries SET bytes=? WHERE id=?", { qint64(info.st_size), old.id });
+        if (kind == 2 && old.totals.bytes != directorySizeFileBytes(info))
+            sql("UPDATE entries SET bytes=? WHERE id=?", { qint64(directorySizeFileBytes(info)), old.id });
         old.device = device(info);
         old.scope = scope;
         old.inode = inode(info);
         old.modified = stamp(info.st_mtim);
         old.changed = stamp(info.st_ctim);
         if (kind == 2)
-            old.totals.bytes = info.st_size;
+            old.totals.bytes = directorySizeFileBytes(info);
         return old;
     }
     void insertLeaf(qint64 parent, const QString& name, const struct stat& info, int scope)
     {
         const bool regular = S_ISREG(info.st_mode);
         pendingLeaves.append(QVariantList{parent, name, regular ? 2 : 0,
-            regular ? qint64(info.st_size) : 0, regular ? 1 : 0, 0, true,
+            regular ? qint64(directorySizeFileBytes(info)) : 0, regular ? 1 : 0, 0, true,
             device(info), inode(info), stamp(info.st_mtim), stamp(info.st_ctim), epoch, scope});
         if (pendingLeaves.size() == 64 * 13) flushLeaves();
     }
@@ -708,7 +727,7 @@ public:
                     const int scope = scopeFor(childPath);
                     insertLeaf(frame.id, name, info, scope);
                     if (!scope && S_ISREG(info.st_mode)) {
-                        work.progress->bytes.fetch_add(info.st_size, std::memory_order_relaxed);
+                        work.progress->bytes.fetch_add(directorySizeFileBytes(info), std::memory_order_relaxed);
                         work.progress->files.fetch_add(1, std::memory_order_relaxed);
                     }
                     continue;
@@ -725,7 +744,7 @@ public:
                 if (current.scope)
                     continue;
                 if (current.kind == 2) {
-                    work.progress->bytes.fetch_add(info.st_size, std::memory_order_relaxed);
+                    work.progress->bytes.fetch_add(directorySizeFileBytes(info), std::memory_order_relaxed);
                     work.progress->files.fetch_add(1, std::memory_order_relaxed);
                 } else if (current.kind == 1) {
                     work.progress->folders.fetch_add(1, std::memory_order_relaxed);
@@ -874,7 +893,7 @@ public:
                     || !S_ISREG(info.st_mode) || child.device.toULongLong() != quint64(info.st_dev)
                     || child.inode.toULongLong() != quint64(info.st_ino)
                     || child.modified != stamp(info.st_mtim) || child.changed != stamp(info.st_ctim)
-                    || child.totals.bytes != info.st_size)
+                    || child.totals.bytes != directorySizeFileBytes(info))
                     updatePath(QDir(frame.path).filePath(child.name));
             }
         } catch (...) {
@@ -957,7 +976,7 @@ public:
         }
         if (old.id && old.device == device(info) && old.inode == inode(info)
             && old.modified == stamp(info.st_mtim) && old.changed == stamp(info.st_ctim)
-            && (old.kind != 2 || old.totals.bytes == info.st_size))
+            && (old.kind != 2 || old.totals.bytes == directorySizeFileBytes(info)))
             return;
         const Node next = upsert(parent.id, name, info, false, &old, scopeFor(path, old.scope));
         propagate(parent.id, next.contribution() - old.contribution());

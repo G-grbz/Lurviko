@@ -433,6 +433,42 @@ private slots:
         index.retain(&reader, cached); index.request(cached);
         QVERIFY(wait(index, cached, 17));
     }
+    void sparseFilesCountTheirAllocatedData()
+    {
+        QTemporaryDir temp;
+        const auto root = temp.path() + "/images";
+        QVERIFY(QDir().mkpath(root));
+        // A VM-style image: a little real data, then a huge hole.
+        QFile image(root + "/disk.raw");
+        QVERIFY(image.open(QIODevice::WriteOnly));
+        QCOMPARE(image.write(QByteArray(64 * 1024, 'x')), qint64(64 * 1024));
+        QVERIFY(image.resize(qint64(64) << 30));
+        image.close();
+        QFile plain(root + "/notes.txt");
+        QVERIFY(plain.open(QIODevice::WriteOnly));
+        QCOMPARE(plain.write(QByteArray(100, 'y')), qint64(100));
+        plain.close();
+        struct stat imageInfo {}, plainInfo {}, viaStatx {};
+        QCOMPARE(::stat(QFile::encodeName(image.fileName()).constData(), &imageInfo), 0);
+        QCOMPARE(::stat(QFile::encodeName(plain.fileName()).constData(), &plainInfo), 0);
+        if (imageInfo.st_blocks == 0 || qint64(imageInfo.st_blocks) * 512 >= imageInfo.st_size)
+            QSKIP("The temporary filesystem does not report sparse allocation");
+        // The statx fast path reports the same allocation as stat().
+        QCOMPARE(directoryMetadataAt(AT_FDCWD, QFile::encodeName(image.fileName()).constData(), &viaStatx, true), 0);
+        QCOMPARE(viaStatx.st_blocks, imageInfo.st_blocks);
+        const qint64 allocated = qint64(imageInfo.st_blocks) * 512;
+        QCOMPARE(directorySizeFileBytes(imageInfo), allocated);
+        QCOMPARE(directorySizeFileBytes(plainInfo), qint64(100)); // exact size, not the 4 KiB block
+        DirectorySizeIndex index(temp.path() + "/cache/index.sqlite");
+        index.retain(this, root);
+        index.request(root);
+        QVERIFY(wait(index, root, allocated + 100));
+        // Growing the hole must not change the total; writing data must.
+        QVERIFY(QFile(image.fileName()).resize(qint64(128) << 30));
+        index.observePaths({ image.fileName() });
+        index.request(root, true);
+        QVERIFY(wait(index, root, allocated + 100));
+    }
     void statxAndFallbackKeepMetadataAndLinkSemantics()
     {
         QTemporaryDir temp;

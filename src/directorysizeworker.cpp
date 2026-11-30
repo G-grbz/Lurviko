@@ -97,8 +97,9 @@ DirectorySizeResult scanDirectorySize(const QString &root,
             push(::openat(descriptor, entry->d_name,
                 O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW), childIndex);
         } else if (haveInfo && S_ISREG(info.st_mode)) {
-            ++result.files; result.bytes += info.st_size;
-            if (child) { ++child->files; child->bytes += info.st_size; }
+            const qint64 bytes = directorySizeFileBytes(info);
+            ++result.files; result.bytes += bytes;
+            if (child) { ++child->files; child->bytes += bytes; }
         }
         // Budget CPU time, not time spent waiting on storage. No QString,
         // QFileInfo, path normalization or map lookup is needed per descendant.
