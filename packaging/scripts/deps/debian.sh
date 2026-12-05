@@ -12,6 +12,7 @@ apt-get install -y --no-install-recommends \
   qt6-tools-dev qt6-tools-dev-tools libqt6sql6-sqlite \
   libkf6kio-dev libkf6service-dev libkf6wallet-dev libkf6iconthemes-dev \
   libkf6archive-dev libkf6windowsystem-dev kio6 libssl-dev libfribidi0 \
+  libavformat-dev libavcodec-dev libavutil-dev \
   libxcb-cursor0 libxkbcommon-x11-0 \
   qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts \
   qml6-module-qtquick-window qml6-module-qtquick-templates qml6-module-qtquick-effects \

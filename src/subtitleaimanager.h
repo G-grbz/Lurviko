@@ -1,7 +1,10 @@
 #pragma once
 
+#include "bitmapsubtitle.h"
+
 #include <QObject>
 #include <QProcess>
+#include <QFuture>
 #include <QJsonObject>
 #include <QString>
 #include <QVector>
@@ -60,6 +63,7 @@ public:
     Q_INVOKABLE bool requestEmbeddedSubtitle(const QString &mediaPath, int subtitleTrackIndex);
     Q_INVOKABLE void clearSelectedSubtitle();
     Q_INVOKABLE QString selectedSubtitleAt(qint64 positionMs) const;
+    Q_INVOKABLE QVariantList selectedSubtitleBitmapAt(qint64 positionMs) const;
     Q_INVOKABLE QVariantMap cacheInfo(const QString &filePath,
                                       const QString &language,
                                       const QString &qualityProfile,
@@ -85,7 +89,8 @@ signals:
     void selectedSubtitleChanged();
     void downloadsAllowedChanged();
     void selectedSubtitleLoadingChanged();
-    void subtitleSourcesReady(const QString &mediaPath, const QVariantList &sources);
+    void subtitleSourcesReady(const QString &mediaPath, const QVariantList &sources,
+                              const QStringList &audioFormats);
     void embeddedSubtitleReady(const QString &mediaPath, int trackIndex, bool success);
     void completed(const QString &outputPath);
     void failed(const QString &message);
@@ -101,6 +106,15 @@ private:
         qint64 startMs = 0;
         qint64 endMs = 0;
         QString text;
+    };
+    struct MediaTracks {
+        QVariantList subtitles;
+        QStringList audioFormats;
+    };
+    struct EmbeddedSubtitle {
+        QVector<LiveCue> text;
+        QVector<BitmapSubtitleCue> bitmap;
+        bool isEmpty() const { return text.isEmpty() && bitmap.isEmpty(); }
     };
 
     QString workerPath() const;
@@ -119,10 +133,12 @@ private:
     QVariantMap cacheInfoFromDirectory(const QString &directory,
                                        const QString &translateTo) const;
     static QString normalizedLanguageCode(const QString &value);
-    static QVariantList discoverSubtitleSources(const QString &filePath);
+    static MediaTracks discoverTracks(const QString &filePath);
     static QString mediaCacheKey(const QString &filePath);
     static QVector<LiveCue> extractEmbeddedSubtitle(const QString &mediaPath, int subtitleTrackIndex);
-    void applyEmbeddedSubtitle(const QString &mediaPath, int subtitleTrackIndex, const QVector<LiveCue> &cues);
+    static EmbeddedSubtitle readEmbeddedSubtitle(const QString &path, int trackIndex,
+                                                 const std::function<bool()> &cancelled);
+    void applyEmbeddedSubtitle(const QString &mediaPath, int subtitleTrackIndex, const EmbeddedSubtitle &subtitle);
     void cancelSubtitleSelection();
     bool startWorker(const QStringList &arguments, const QString &initialStatus);
     void consumeLine(const QByteArray &line);
@@ -154,12 +170,14 @@ private:
     QVector<LiveCue> m_liveTranslatedCues;
     bool m_liveTranslationActive = false;
     QVector<LiveCue> m_selectedSubtitleCues;
+    QVector<BitmapSubtitleCue> m_selectedSubtitleBitmap;
     QString m_selectedSubtitlePath;
     int m_liveRevision = 0;
     bool m_selectedSubtitleLoading = false;
     quint64 m_selectionRequest = 0;
     quint64 m_sourcesRequest = 0;
     QString m_sourcesPendingKey;
-    QCache<QString, QVariantList> m_sourcesCache{16};
+    QCache<QString, MediaTracks> m_sourcesCache{16};
     QCache<QString, QVector<LiveCue>> m_embeddedCache{32000};
+    QFuture<EmbeddedSubtitle> m_subtitleRead;
 };

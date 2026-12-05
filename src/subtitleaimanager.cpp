@@ -19,6 +19,7 @@
 #include <QUrl>
 #include <QDateTime>
 #include <QFutureWatcher>
+#include <QPromise>
 #include <QtConcurrentRun>
 #include <QtMath>
 
@@ -27,6 +28,37 @@
 #ifndef LURVIKO_SOURCE_DIR
 #define LURVIKO_SOURCE_DIR ""
 #endif
+
+namespace {
+QString audioFormat(const QString &codec, const QString &profile)
+{
+    static const QHash<QString, QString> labels{
+        {QStringLiteral("eac3"), QStringLiteral("E-AC3")},
+        {QStringLiteral("truehd"), QStringLiteral("TrueHD")},
+        {QStringLiteral("opus"), QStringLiteral("Opus")},
+        {QStringLiteral("vorbis"), QStringLiteral("Vorbis")},
+        {QStringLiteral("mp3adu"), QStringLiteral("MP3 ADU")},
+        {QStringLiteral("mp3on4"), QStringLiteral("MP3")},
+        {QStringLiteral("mpegh_3d_audio"), QStringLiteral("MPEG-H 3D Audio")},
+        {QStringLiteral("wmav1"), QStringLiteral("WMA")},
+        {QStringLiteral("wmav2"), QStringLiteral("WMA 2")},
+        {QStringLiteral("wmapro"), QStringLiteral("WMA Pro")},
+        {QStringLiteral("wmalossless"), QStringLiteral("WMA Lossless")}
+    };
+    if (codec == QLatin1String("dts") && profile.startsWith(QLatin1String("DTS")))
+        return profile;
+    if (codec == QLatin1String("aac") && !profile.isEmpty() && profile != QLatin1String("unknown"))
+        return profile.startsWith(QLatin1String("HE-AAC")) ? profile : QStringLiteral("AAC ") + profile;
+    return codec == QLatin1String("unknown") ? QString()
+        : labels.value(codec, QString(codec).replace(QLatin1Char('_'), QLatin1Char(' ')).toUpper());
+}
+
+bool isBitmapSubtitle(const QString &codec)
+{
+    return codec == QLatin1String("hdmv_pgs_subtitle") || codec == QLatin1String("dvd_subtitle")
+        || codec == QLatin1String("dvb_subtitle") || codec == QLatin1String("xsub");
+}
+}
 
 SubtitleAiManager::SubtitleAiManager(QObject *parent)
     : QObject(parent)
@@ -42,6 +74,7 @@ SubtitleAiManager::SubtitleAiManager(QObject *parent)
 
 SubtitleAiManager::~SubtitleAiManager()
 {
+    m_subtitleRead.cancel();
     if (m_process.state() != QProcess::NotRunning) {
         m_process.kill();
         m_process.waitForFinished(1000);
@@ -230,7 +263,9 @@ QString SubtitleAiManager::normalizedLanguageCode(const QString &value)
 
 QVariantList SubtitleAiManager::subtitleSources(const QString &filePath) const
 {
-    return discoverSubtitleSources(filePath);
+    auto sources = discoverTracks(filePath).subtitles;
+    sources.removeIf([](const auto &item) { return item.toMap().value(QStringLiteral("bitmap")).toBool(); });
+    return sources;
 }
 
 QString SubtitleAiManager::mediaCacheKey(const QString &filePath)
@@ -249,25 +284,25 @@ void SubtitleAiManager::requestSubtitleSources(const QString &filePath)
     const auto request = ++m_sourcesRequest;
     m_sourcesPendingKey.clear();
     if (const auto *cached = m_sourcesCache.object(key)) {
-        emit subtitleSourcesReady(path, *cached);
+        emit subtitleSourcesReady(path, cached->subtitles, cached->audioFormats);
         return;
     }
     m_sourcesPendingKey = key;
-    auto *watcher = new QFutureWatcher<QVariantList>(this);
-    connect(watcher, &QFutureWatcher<QVariantList>::finished, this, [this, watcher, request, key, path] {
-        const auto sources = watcher->result();
+    auto *watcher = new QFutureWatcher<MediaTracks>(this);
+    connect(watcher, &QFutureWatcher<MediaTracks>::finished, this, [this, watcher, request, key, path] {
+        const auto tracks = watcher->result();
         watcher->deleteLater();
         if (request != m_sourcesRequest) return;
         m_sourcesPendingKey.clear();
-        m_sourcesCache.insert(key, new QVariantList(sources));
-        emit subtitleSourcesReady(path, sources);
+        m_sourcesCache.insert(key, new MediaTracks(tracks));
+        emit subtitleSourcesReady(path, tracks.subtitles, tracks.audioFormats);
     });
-    watcher->setFuture(QtConcurrent::run([path] { return discoverSubtitleSources(path); }));
+    watcher->setFuture(QtConcurrent::run([path] { return discoverTracks(path); }));
 }
 
-QVariantList SubtitleAiManager::discoverSubtitleSources(const QString &filePath)
+SubtitleAiManager::MediaTracks SubtitleAiManager::discoverTracks(const QString &filePath)
 {
-    QVariantList result;
+    MediaTracks result;
     const QString inputPath = normalizeLocalPath(filePath);
     const QFileInfo mediaInfo(inputPath);
     if (!mediaInfo.exists() || !mediaInfo.isFile())
@@ -277,8 +312,8 @@ QVariantList SubtitleAiManager::discoverSubtitleSources(const QString &filePath)
     if (!ffprobe.isEmpty()) {
         QProcess probe;
         probe.setProgram(ffprobe);
-        probe.setArguments({QStringLiteral("-v"), QStringLiteral("error"), QStringLiteral("-select_streams"), QStringLiteral("s"),
-                            QStringLiteral("-show_entries"), QStringLiteral("stream=codec_name:stream_tags=language,title:stream_disposition=forced,hearing_impaired,captions"),
+        probe.setArguments({QStringLiteral("-v"), QStringLiteral("error"),
+                            QStringLiteral("-show_entries"), QStringLiteral("stream=codec_type,codec_name,profile:stream_tags=language,title:stream_disposition=forced,hearing_impaired,captions"),
                             QStringLiteral("-of"), QStringLiteral("json"), mediaInfo.absoluteFilePath()});
         probe.start();
         if (probe.waitForFinished(1800) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0) {
@@ -288,11 +323,13 @@ QVariantList SubtitleAiManager::discoverSubtitleSources(const QString &filePath)
             for (const QJsonValue &value : streams) {
                 const QJsonObject stream = value.toObject();
                 const QString codec = stream.value(QStringLiteral("codec_name")).toString().toLower();
-                if (codec == QLatin1String("hdmv_pgs_subtitle") || codec == QLatin1String("dvd_subtitle")
-                    || codec == QLatin1String("dvb_subtitle") || codec == QLatin1String("xsub")) {
-                    ++subtitleOrdinal;
+                const QString type = stream.value(QStringLiteral("codec_type")).toString();
+                if (type == QLatin1String("audio")) {
+                    result.audioFormats.append(audioFormat(codec, stream.value(QStringLiteral("profile")).toString()));
                     continue;
                 }
+                if (type != QLatin1String("subtitle"))
+                    continue;
                 const QJsonObject tags = stream.value(QStringLiteral("tags")).toObject();
                 QVariantMap item;
                 item.insert(QStringLiteral("kind"), QStringLiteral("embedded"));
@@ -304,9 +341,10 @@ QVariantList SubtitleAiManager::discoverSubtitleSources(const QString &filePath)
                 item.insert(QStringLiteral("hearingImpaired"), disposition.value(QStringLiteral("hearing_impaired")).toInt() != 0);
                 item.insert(QStringLiteral("captions"), disposition.value(QStringLiteral("captions")).toInt() != 0);
                 item.insert(QStringLiteral("codec"), codec);
+                item.insert(QStringLiteral("bitmap"), isBitmapSubtitle(codec));
                 item.insert(QStringLiteral("path"), QString());
                 item.insert(QStringLiteral("fileName"), QString());
-                result.append(item);
+                result.subtitles.append(item);
                 ++subtitleOrdinal;
             }
         }
@@ -349,7 +387,7 @@ QVariantList SubtitleAiManager::discoverSubtitleSources(const QString &filePath)
         item.insert(QStringLiteral("codec"), subtitleInfo.suffix().toLower());
         item.insert(QStringLiteral("path"), subtitleInfo.absoluteFilePath());
         item.insert(QStringLiteral("fileName"), subtitleInfo.fileName());
-        result.append(item);
+        result.subtitles.append(item);
     }
     return result;
 }
@@ -657,6 +695,7 @@ bool SubtitleAiManager::selectSubtitleFile(const QString &subtitlePath)
         return false;
     cancelSubtitleSelection();
     m_selectedSubtitleCues = cues;
+    m_selectedSubtitleBitmap.clear();
     m_selectedSubtitlePath = info.absoluteFilePath();
     // Publish the new selection before releasing live translation ownership.
     clearLiveCues();
@@ -668,16 +707,17 @@ bool SubtitleAiManager::selectSubtitleFile(const QString &subtitlePath)
 
 bool SubtitleAiManager::selectEmbeddedSubtitle(const QString &mediaPath, int subtitleTrackIndex)
 {
-    const auto cues = extractEmbeddedSubtitle(mediaPath, subtitleTrackIndex);
-    if (cues.isEmpty()) return false;
+    const auto subtitle = readEmbeddedSubtitle(mediaPath, subtitleTrackIndex, [] { return false; });
+    if (subtitle.isEmpty()) return false;
     cancelSubtitleSelection();
-    applyEmbeddedSubtitle(mediaPath, subtitleTrackIndex, cues);
+    applyEmbeddedSubtitle(mediaPath, subtitleTrackIndex, subtitle);
     return true;
 }
 
 void SubtitleAiManager::cancelSubtitleSelection()
 {
     ++m_selectionRequest;
+    m_subtitleRead.cancel();
     if (!m_selectedSubtitleLoading) return;
     m_selectedSubtitleLoading = false;
     emit selectedSubtitleLoadingChanged();
@@ -691,30 +731,30 @@ bool SubtitleAiManager::requestEmbeddedSubtitle(const QString &mediaPath, int su
     const auto request = m_selectionRequest;
     const QString key = mediaCacheKey(path) + QLatin1Char('#') + QString::number(subtitleTrackIndex);
     if (const auto *cached = m_embeddedCache.object(key)) {
-        applyEmbeddedSubtitle(path, subtitleTrackIndex, *cached);
+        applyEmbeddedSubtitle(path, subtitleTrackIndex, {*cached, {}});
         emit embeddedSubtitleReady(path, subtitleTrackIndex, true);
         return true;
     }
     m_selectedSubtitleLoading = true;
     emit selectedSubtitleLoadingChanged();
-    auto *watcher = new QFutureWatcher<QVector<LiveCue>>(this);
-    connect(watcher, &QFutureWatcher<QVector<LiveCue>>::finished, this,
+    auto *watcher = new QFutureWatcher<EmbeddedSubtitle>(this);
+    connect(watcher, &QFutureWatcher<EmbeddedSubtitle>::finished, this,
         [this, watcher, request, key, path, subtitleTrackIndex] {
-            const auto cues = watcher->result();
             watcher->deleteLater();
-            if (request != m_selectionRequest) return;
+            if (request != m_selectionRequest || watcher->isCanceled()) return;
+            const auto subtitle = watcher->result();
             m_selectedSubtitleLoading = false;
-            if (!cues.isEmpty()) {
-                // Bound the cache by cue count; failed or stale reads are never cached.
-                m_embeddedCache.insert(key, new QVector<LiveCue>(cues), cues.size());
-                applyEmbeddedSubtitle(path, subtitleTrackIndex, cues);
-            }
+            if (!subtitle.text.isEmpty())
+                m_embeddedCache.insert(key, new QVector<LiveCue>(subtitle.text), subtitle.text.size());
+            if (!subtitle.isEmpty())
+                applyEmbeddedSubtitle(path, subtitleTrackIndex, subtitle);
             emit selectedSubtitleLoadingChanged();
-            emit embeddedSubtitleReady(path, subtitleTrackIndex, !cues.isEmpty());
+            emit embeddedSubtitleReady(path, subtitleTrackIndex, !subtitle.isEmpty());
         });
-    watcher->setFuture(QtConcurrent::run([path, subtitleTrackIndex] {
-        return extractEmbeddedSubtitle(path, subtitleTrackIndex);
-    }));
+    m_subtitleRead = QtConcurrent::run([path, subtitleTrackIndex](QPromise<EmbeddedSubtitle> &promise) {
+        promise.addResult(readEmbeddedSubtitle(path, subtitleTrackIndex, [&promise] { return promise.isCanceled(); }));
+    });
+    watcher->setFuture(m_subtitleRead);
     return true;
 }
 
@@ -756,11 +796,25 @@ QVector<SubtitleAiManager::LiveCue> SubtitleAiManager::extractEmbeddedSubtitle(c
     return loadSubtitleFile(temporary.fileName());
 }
 
-void SubtitleAiManager::applyEmbeddedSubtitle(const QString &mediaPath, int subtitleTrackIndex, const QVector<LiveCue> &cues)
+SubtitleAiManager::EmbeddedSubtitle SubtitleAiManager::readEmbeddedSubtitle(
+    const QString &mediaPath, int trackIndex, const std::function<bool()> &cancelled)
+{
+    if (trackIndex < 0)
+        return {};
+    const QFileInfo info(normalizeLocalPath(mediaPath));
+    if (!info.isFile())
+        return {};
+    if (auto bitmap = readBitmapSubtitles(info.absoluteFilePath(), trackIndex, cancelled))
+        return {{}, std::move(*bitmap)};
+    return cancelled() ? EmbeddedSubtitle{} : EmbeddedSubtitle{extractEmbeddedSubtitle(info.absoluteFilePath(), trackIndex), {}};
+}
+
+void SubtitleAiManager::applyEmbeddedSubtitle(const QString &mediaPath, int subtitleTrackIndex, const EmbeddedSubtitle &subtitle)
 {
     const QFileInfo mediaInfo(normalizeLocalPath(mediaPath));
     clearLiveCues();
-    m_selectedSubtitleCues = cues;
+    m_selectedSubtitleCues = subtitle.text;
+    m_selectedSubtitleBitmap = subtitle.bitmap;
     QString canonical = mediaInfo.canonicalFilePath();
     if (canonical.isEmpty())
         canonical = mediaInfo.absoluteFilePath();
@@ -776,6 +830,7 @@ void SubtitleAiManager::clearSelectedSubtitle()
     if (m_selectedSubtitleCues.isEmpty() && m_selectedSubtitlePath.isEmpty())
         return;
     m_selectedSubtitleCues.clear();
+    m_selectedSubtitleBitmap.clear();
     m_selectedSubtitlePath.clear();
     ++m_liveRevision;
     emit liveRevisionChanged();
@@ -790,6 +845,15 @@ QString SubtitleAiManager::selectedSubtitleAt(qint64 positionMs) const
         if (it->endMs + 1500 < positionMs)
             break;
     }
+    return {};
+}
+
+QVariantList SubtitleAiManager::selectedSubtitleBitmapAt(qint64 positionMs) const
+{
+    const auto next = std::upper_bound(m_selectedSubtitleBitmap.cbegin(), m_selectedSubtitleBitmap.cend(),
+        positionMs, [](qint64 position, const BitmapSubtitleCue &cue) { return position < cue.startMs; });
+    if (next != m_selectedSubtitleBitmap.cbegin() && positionMs < (next - 1)->endMs)
+        return (next - 1)->rectangles;
     return {};
 }
 

@@ -108,6 +108,11 @@ Rectangle {
 
     MusicMetadataManager {
         id: musicMetadata
+        onAudioChanged: {
+            if (!root.opened || !root.currentItem)
+                return
+            root.setAudioSource(root.playing, true)
+        }
         onMetadataReady: function(url, result) {
             if (url !== root.currentUrl || !root.opened) return
             root.trackMeta = {title: result.title, artist: result.artist, album: result.album,
@@ -411,10 +416,17 @@ Rectangle {
     function loadCurrent(autoplay) {
         if (!currentItem)
             return
-        player.stop()
-        player.source = String(currentItem.itemUrl || "")
-        loadTrackMetadata()
+        const replaced = musicMetadata.watchAudio(currentUrl)
+        setAudioSource(autoplay, replaced)
         musicLibrary.recordPlayed(root.currentUrl)
+    }
+
+    function setAudioSource(autoplay, reload) {
+        player.stop()
+        if (reload)
+            player.source = ""
+        player.source = currentUrl
+        loadTrackMetadata()
         if (autoplay)
             player.play()
     }
@@ -547,6 +559,8 @@ Rectangle {
 
     function closePlayer() {
         player.stop()
+        player.source = ""
+        musicMetadata.watchAudio("")
         opened = false
         panelVisible = false
         queueOpen = false

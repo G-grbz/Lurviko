@@ -129,4 +129,44 @@ int main(int argc, char **argv) {
     require(player->property("opened").toBool() && player->property("currentUrl").toString() == current,
             "presentation changes retain the shared track");
     std::fprintf(stderr, "MEMORY returned to compact: %lld KiB\nPASS: real Main presentation lifecycle, tab retention, independent detached window and unchanged playback selection\n", (long long)rssKiB());
+
+    if (!baseline) {
+        invoke(player, "closePlayer");
+        for (const QString &extension : {QStringLiteral("mp3"), QStringLiteral("ac3")}) {
+            const QString path = base + "/current." + extension;
+            const QString replacementPath = base + "/replacement." + extension;
+            const QString url = QUrl::fromLocalFile(path).toString();
+            require(QMetaObject::invokeMethod(player, "openUrl",
+                Q_ARG(QVariant, QVariant(url)), Q_ARG(QVariant, QVariant(extension)),
+                Q_ARG(QVariant, QVariant(QString())), Q_ARG(QVariant, QVariant(QVariantList())),
+                Q_ARG(QVariant, QVariant(false))), "music player opens the local audio");
+            require(until([&] {
+                const auto duration = player->property("duration").toInt();
+                return duration >= 2900 && duration < 3200;
+            }), "initial duration comes from the original file");
+            invoke(player, "pause");
+            if (extension == "mp3") {
+                QFile replacement(replacementPath);
+                QFile audio(path);
+                require(replacement.open(QIODevice::ReadOnly) && audio.open(QIODevice::WriteOnly | QIODevice::Truncate),
+                        "same inode can be overwritten for the MP3 test");
+                const QByteArray bytes = replacement.readAll();
+                require(audio.write(bytes) == bytes.size(), "in-place MP3 replacement copies all bytes");
+            } else {
+                require(std::rename(QFile::encodeName(replacementPath).constData(), QFile::encodeName(path).constData()) == 0,
+                        "AC3 is replaced atomically under the same filename");
+            }
+            require(until([&] {
+                const auto duration = player->property("duration").toInt();
+                return duration >= 6900 && duration < 7200;
+            }), "same-URL replacement refreshes the music player duration");
+            QVariant label;
+            require(QMetaObject::invokeMethod(player, "durationText", Q_RETURN_ARG(QVariant, label))
+                    && label.toString() == "0:07" && !player->property("playing").toBool()
+                    && player->property("currentUrl").toString() == url,
+                    "duration label follows replacement and paused playback stays idle");
+            invoke(player, "closePlayer");
+        }
+        std::fprintf(stderr, "PASS: in-place MP3 and atomic AC3 replacement update the displayed duration\n");
+    }
 }

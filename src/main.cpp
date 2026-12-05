@@ -92,6 +92,7 @@
 #include "playbackresumemanager.h"
 #include "videoplayerinputmanager.h"
 #include "subtitleaimanager.h"
+#include "bitmapsubtitle.h"
 #include "subtitlestylemanager.h"
 #include "privatevaultmanager.h"
 #include "popupdismissfilter.h"
@@ -466,6 +467,7 @@ int main(int argc, char *argv[])
     qmlRegisterType<MusicMetadataManager>("Lurviko.Backend", 1, 0, "MusicMetadataManager");
     qmlRegisterType<MusicLibraryManager>("Lurviko.Backend", 1, 0, "MusicLibraryManager");
     qmlRegisterType<SubtitleAiManager>("Lurviko.Backend", 1, 0, "SubtitleAiManager");
+    qmlRegisterType<BitmapSubtitleOverlay>("Lurviko.Backend", 1, 0, "BitmapSubtitleOverlay");
     qmlRegisterType<SubtitleStyleManager>("Lurviko.Backend", 1, 0, "SubtitleStyleManager");
     qmlRegisterType<PrivateVaultManager>("Lurviko.Backend", 1, 0, "PrivateVaultManager");
     qmlRegisterType<PopupDismissFilter>("Lurviko.Backend", 1, 0, "PopupDismissFilter");

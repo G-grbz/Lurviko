@@ -14,6 +14,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QUrl>
+#include <sys/stat.h>
 
 namespace {
 QString tagValue(const QJsonObject &tags, const QStringList &wanted)
@@ -55,11 +56,63 @@ void mergeTags(QJsonObject &target, const QJsonObject &source)
             target.insert(it.key(), it.value());
     }
 }
+
+QString audioIdentity(const QString &path)
+{
+    struct stat info {};
+    if (path.isEmpty() || ::stat(QFile::encodeName(path).constData(), &info) != 0 || !S_ISREG(info.st_mode))
+        return {};
+    return QStringLiteral("%1:%2:%3:%4:%5:%6:%7")
+        .arg(info.st_dev).arg(info.st_ino).arg(info.st_size)
+        .arg(info.st_mtim.tv_sec).arg(info.st_mtim.tv_nsec)
+        .arg(info.st_ctim.tv_sec).arg(info.st_ctim.tv_nsec);
+}
 }
 
 MusicMetadataManager::MusicMetadataManager(QObject *parent)
     : QObject(parent)
 {
+    m_audioChangeTimer.setSingleShot(true);
+    m_audioChangeTimer.setInterval(250);
+    auto schedule = [this] { m_audioChangeTimer.start(); };
+    connect(&m_audioWatcher, &QFileSystemWatcher::fileChanged, this, schedule);
+    connect(&m_audioWatcher, &QFileSystemWatcher::directoryChanged, this, schedule);
+    connect(&m_audioChangeTimer, &QTimer::timeout, this, [this] {
+        if (refreshAudioIdentity())
+            emit audioChanged();
+    });
+}
+
+bool MusicMetadataManager::watchAudio(const QString &url)
+{
+    const QString localPath = localPathForUrl(url);
+    const QString path = localPath.isEmpty() ? QString() : QFileInfo(localPath).absoluteFilePath();
+    if (path == m_audioPath)
+        return refreshAudioIdentity();
+
+    m_audioChangeTimer.stop();
+    const auto watchedPaths = m_audioWatcher.files() + m_audioWatcher.directories();
+    if (!watchedPaths.isEmpty())
+        m_audioWatcher.removePaths(watchedPaths);
+    m_audioPath = path;
+    m_audioIdentity.clear();
+    if (!path.isEmpty()) {
+        // A rename over the playing file removes the file watch. The directory
+        // watch detects replacements and lets us watch the new inode.
+        m_audioWatcher.addPath(QFileInfo(path).absolutePath());
+        refreshAudioIdentity();
+    }
+    return false;
+}
+
+bool MusicMetadataManager::refreshAudioIdentity()
+{
+    const QString identity = audioIdentity(m_audioPath);
+    if (identity.isEmpty())
+        return false;
+    if (!m_audioWatcher.files().contains(m_audioPath))
+        m_audioWatcher.addPath(m_audioPath);
+    return std::exchange(m_audioIdentity, identity) != identity;
 }
 
 QString MusicMetadataManager::localPathForUrl(const QString &url)
@@ -280,8 +333,8 @@ QString MusicMetadataManager::fingerprint(const QString &url)
 {
     const QFileInfo audio(localPathForUrl(url));
     const QString base = audio.absolutePath() + '/' + audio.completeBaseName();
-    QString key = url;
-    for (const QFileInfo &info : {audio, QFileInfo(base + ".lrc"), QFileInfo(base + ".lyrics")})
+    QString key = url + '|' + audioIdentity(audio.filePath());
+    for (const QFileInfo &info : {QFileInfo(base + ".lrc"), QFileInfo(base + ".lyrics")})
         key += '|' + QString::number(info.size()) + ':' + QString::number(info.lastModified().toMSecsSinceEpoch());
     return key;
 }

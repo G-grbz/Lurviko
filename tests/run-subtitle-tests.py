@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -33,12 +34,32 @@ with tempfile.TemporaryDirectory(prefix="gfile-subtitle-tests-") as temporary:
     link[link.index("-o") + 1] = str(root / "subtitle-tests")
     subprocess.run(link, cwd=build, check=True)
     (root / "source.srt").write_text("1\n00:00:00,000 --> 00:00:20,000\nEN original subtitle\n\n")
+    (root / "fixture.tr.vtt").write_text("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nSidecar\n")
+    # A white rectangle on a 320x240 PGS canvas, followed by a clear at 4 s.
+    def segment(seconds, kind, payload=b""):
+        return struct.pack(">2sIIBH", b"PG", seconds * 90000, seconds * 90000, kind, len(payload)) + payload
+
+    def composition(number, state, objects):
+        return struct.pack(">HHBHBBBB", 320, 240, 16, number, state, 0, 0, bool(objects)) + objects
+
+    pixels = bytes((0, 0xC0, 80, 1, 0, 0)) * 24
+    bitmap = (struct.pack(">HBB", 0, 0, 0xC0)
+              + (len(pixels) + 4).to_bytes(3, "big") + struct.pack(">HH", 80, 24) + pixels)
+    (root / "fixture.sup").write_bytes(b"".join((
+        segment(2, 0x16, composition(0, 0x80, struct.pack(">HBBHH", 0, 0, 0, 120, 150))),
+        segment(2, 0x17, struct.pack(">BBHHHH", 1, 0, 120, 150, 80, 24)),
+        segment(2, 0x14, bytes((0, 0, 1, 235, 128, 128, 255))),
+        segment(2, 0x15, bitmap), segment(2, 0x80),
+        segment(4, 0x16, composition(1, 0, b"")), segment(4, 0x80),
+    )))
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
         "-i", "color=c=blue:s=320x240:r=25", "-i", str(root / "source.srt"),
-        "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "120",
-        "-map", "0:v", "-map", "1:0", "-map", "1:0", "-map", "1:0",
+        "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-itsoffset", "2",
+        "-i", str(root / "fixture.sup"), "-t", "120",
+        "-map", "0:v", "-map", "1:0", "-map", "1:0", "-map", "1:0", "-map", "3:0",
         "-map", "2:a", "-map", "2:a", "-map", "2:a", "-c:a", "aac",
-        "-c:v", "mpeg4", "-c:s", "srt", "-metadata:s:s:0", "language=eng",
+        "-c:a:2", "dca", "-ar:a:2", "48000", "-strict", "experimental",
+        "-c:v", "mpeg4", "-c:s", "srt", "-c:s:3", "copy", "-metadata:s:s:0", "language=eng",
         "-disposition:s:0", "default", "-disposition:s:1", "forced",
         "-disposition:s:2", "hearing_impaired", str(root / "fixture.mkv")], check=True)
     slowProbes = root / "slow-probes"

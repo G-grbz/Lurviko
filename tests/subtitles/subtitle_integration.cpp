@@ -12,6 +12,7 @@
 #include <QMediaPlayer>
 #include <QMediaMetaData>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
 #include <QQmlContext>
@@ -201,7 +202,15 @@ ApplicationWindow {
     require(until([&] { return !manager->selectedSubtitleLoading() && manager->selectedSubtitlePath().startsWith("embedded:"); }),
             "saved embedded CC restored asynchronously");
     QQmlExpression loadedSources(qmlContext(player), viewer, "subtitleAiExistingSources.length");
-    require(until([&] { return loadedSources.evaluate().toInt() == 3; }), "subtitle discovery completes asynchronously");
+    require(until([&] { return loadedSources.evaluate().toInt() == 4; }),
+            "text and sidecar discovery completes without including PGS in translation sources");
+    require(trackRow("audioTrackPopup", "videoAudioTrack2")->property("text").toString().endsWith("DTS"),
+            "audio menu shows the actual DTS codec");
+    require(trackRow("subtitleTrackPopup", "videoSubtitleTrack0")->property("text").toString().endsWith("SRT")
+            && trackRow("subtitleTrackPopup", "videoSubtitleTrack3")->property("text").toString().endsWith("PGS"),
+            "subtitle menu shows both text and bitmap formats");
+    QQmlExpression sidecarLabel(qmlContext(player), viewer, "externalSubtitleLabel(subtitleExternalSources()[0])");
+    require(sidecarLabel.evaluate().toString().endsWith("WebVTT"), "sidecar menu shows its format");
     require(player->activeAudioTrack() == 2
             && trackRow("audioTrackPopup", "videoAudioTrack2")->property("highlighted").toBool()
             && !trackRow("audioTrackPopup", "videoAudioTrack0")->property("highlighted").toBool(),
@@ -548,6 +557,39 @@ Window {
     require(lightMask == darkMask && !darkMask.isEmpty(), "player chrome, menus and pause screen stay dark in both themes");
     std::fprintf(stderr, "PASS: fixed dark player, menus and pause screen in light/dark theme\n");
 
+    QMetaObject::invokeMethod(viewer, "selectEmbeddedSubtitle", Q_ARG(QVariant, QVariant(3)));
+    require(until([&] { return !manager->selectedSubtitleLoading() && manager->selectedSubtitlePath().endsWith("#3"); }),
+            "viewer loads the selected PGS track");
+    player->pause();
+    auto *bitmapOverlay = viewer->findChild<BitmapSubtitleOverlay *>("videoBitmapSubtitleOverlay");
+    require(bitmapOverlay, "bitmap overlay is part of the video viewport");
+    player->setPosition(2500);
+    require(until([&] { return bitmapOverlay->isVisible() && !bitmapOverlay->rectangles().isEmpty(); }),
+            "seeking into the PGS cue renders its bitmap");
+    const auto bitmap = bitmapOverlay->rectangles().first().toMap();
+    const auto image = bitmap.value("image").value<QImage>();
+    require(image.size() == QSize(80, 24) && qAlpha(image.pixel(40, 12)) == 255
+            && bitmap.value("bounds").toRectF() == QRectF(0.375, 0.625, 0.25, 0.1),
+            "PGS rendering preserves the decoded palette, size and canvas position");
+    QImage painted(bitmapOverlay->size().toSize(), QImage::Format_ARGB32_Premultiplied);
+    require(!painted.isNull(), "overlay matches a valid video rectangle");
+    painted.fill(Qt::transparent);
+    {
+        QPainter painter(&painted);
+        bitmapOverlay->paint(&painter);
+    }
+    require(qAlpha(painted.pixel(painted.width() / 2, painted.height() * 2 / 3)) > 0,
+            "PGS bitmap is painted inside the video rectangle");
+    player->setPosition(4500);
+    require(until([&] { return bitmapOverlay->rectangles().isEmpty(); }), "PGS clear display set hides the cue");
+    player->setPosition(2500);
+    require(until([&] { return !bitmapOverlay->rectangles().isEmpty(); }), "seeking backwards restores the PGS cue");
+    QMetaObject::invokeMethod(viewer, "selectEmbeddedSubtitle", Q_ARG(QVariant, QVariant(0)));
+    require(until([&] { return bitmapOverlay->rectangles().isEmpty()
+            && manager->selectedSubtitleAt(2500).contains("EN original subtitle"); }),
+            "switching to a text track clears the bitmap overlay");
+    std::fprintf(stderr, "PASS: DTS, SRT, WebVTT and PGS labels, PGS paint, seek, clear and track switching\n");
+
     // Keep subtitles, icons, and pause-screen effects alive while switching
     // between windows. Rendering resources must belong to only one window.
     const QString realPath = qEnvironmentVariable("LURVIKO_VIDEO_REAL_PATH");
@@ -562,8 +604,33 @@ Window {
         player->play();
         require(until([&] { return viewer->property("firstVideoFrameReady").toBool(); }), "real film first frame arrives");
         const auto realFirstFrame = opening.elapsed();
-        QMetaObject::invokeMethod(viewer, "selectEmbeddedSubtitle", Q_ARG(QVariant, QVariant(1)));
+        bool hasPgsTrack = false;
+        const int pgsTrack = qEnvironmentVariableIntValue("LURVIKO_VIDEO_REAL_PGS_TRACK", &hasPgsTrack);
+        bool hasDtsTrack = false;
+        const int dtsTrack = qEnvironmentVariableIntValue("LURVIKO_VIDEO_REAL_DTS_TRACK", &hasDtsTrack);
+        if (hasPgsTrack || hasDtsTrack) {
+            QQmlExpression formats(qmlContext(player), viewer, "audioFormats.length");
+            require(until([&] { return formats.evaluate().toInt() > 0; }),
+                    "real film codecs are discovered");
+            if (hasDtsTrack) {
+                auto *row = trackRow("audioTrackPopup", "videoAudioTrack" + QString::number(dtsTrack));
+                require(row->property("text").toString().contains("DTS"), "real film DTS label is correct");
+            }
+            if (hasPgsTrack) {
+                auto *row = trackRow("subtitleTrackPopup", "videoSubtitleTrack" + QString::number(pgsTrack));
+                require(row->property("text").toString().endsWith("PGS"), "real film PGS label is correct");
+            }
+            closeTracks.evaluate();
+        }
+        QMetaObject::invokeMethod(viewer, "selectEmbeddedSubtitle", Q_ARG(QVariant, QVariant(hasPgsTrack ? pgsTrack : 1)));
         require(until([&] { return !manager->selectedSubtitleLoading(); }), "real film embedded CC extraction completes");
+        if (hasPgsTrack) {
+            const int cueMs = qEnvironmentVariableIntValue("LURVIKO_VIDEO_REAL_CUE_MS");
+            player->pause();
+            player->setPosition(cueMs);
+            require(until([&] { return bitmapOverlay->isVisible() && !bitmapOverlay->rectangles().isEmpty(); }),
+                    "real film PGS bitmap is visible at the expected cue time");
+        }
         heartbeat.stop();
         std::fprintf(stderr, "Real film opening: first frame %lld ms, longest UI gap %lld ms, %d heartbeat ticks\n",
                      realFirstFrame, longestGap, pulses);

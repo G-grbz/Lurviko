@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(Lurviko VERSION 1.7.1 LANGUAGES CXX)
+project(Lurviko VERSION 1.7.2 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 
@@ -80,6 +80,8 @@ set(CMAKE_AUTORCC ON)
 
 find_package(Qt6 6.8 REQUIRED COMPONENTS Quick QuickControls2 Network NetworkAuth Concurrent Widgets DBus Multimedia Sql)
 find_package(OpenSSL 3.2 REQUIRED COMPONENTS Crypto)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FFmpeg REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil)
 find_package(KF6KIO REQUIRED)
 find_package(KF6Service REQUIRED)
 find_package(KF6Wallet REQUIRED)
@@ -233,6 +235,8 @@ qt_add_executable(lurviko
     src/frameratematchclient.h
     src/subtitleaimanager.cpp
     src/subtitleaimanager.h
+    src/bitmapsubtitle.cpp
+    src/bitmapsubtitle.h
     src/subtitlestylemanager.cpp
     src/subtitlestylemanager.h
     src/privatevaultmanager.cpp
@@ -449,6 +453,7 @@ target_link_libraries(lurviko PRIVATE
     KF6::Archive
     KF6::WindowSystem
     OpenSSL::Crypto
+    PkgConfig::FFmpeg
 )
 
 if(LURVIKO_HAS_EMBEDDED_TERMINAL)

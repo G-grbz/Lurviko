@@ -53,6 +53,12 @@ with SessionDirectory(prefix="lurviko-music-presentation-") as temporary:
     subprocess.run(link, cwd=build, check=True)
     if os.environ.get("LURVIKO_PRESENTATION_SAVE_BINARY"):
         shutil.copy2(binary, os.environ["LURVIKO_PRESENTATION_SAVE_BINARY"])
+    if not os.environ.get("LURVIKO_PRESENTATION_BASELINE"):
+        for extension, codec in (("mp3", "libmp3lame"), ("ac3", "ac3")):
+            for name, duration in (("current", "3"), ("replacement", "7")):
+                subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                    "anullsrc=r=48000:cl=mono", "-t", duration, "-c:a", codec,
+                    str(root / f"{name}.{extension}")], check=True)
     environment = dict(os.environ, QT_QPA_PLATFORM=os.environ.get("LURVIKO_PRESENTATION_QPA", "offscreen"),
         XDG_CONFIG_HOME=str(root / "config"), XDG_DATA_HOME=str(root / "data"), XDG_CACHE_HOME=str(root / "cache"),
         LURVIKO_PRESENTATION_ROOT=str(root), PULSE_SERVER="unix:" + str(root / "no-pulse"))

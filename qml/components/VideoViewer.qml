@@ -104,7 +104,11 @@ Popup {
     property string subtitleAiMode: "transcribe"
     property int subtitleAiSourceIndex: 0
     property int subtitleAiExistingSourceIndex: 0
-    property var subtitleAiExistingSources: []
+    property var subtitleSources: []
+    readonly property var subtitleAiExistingSources: subtitleSources.filter(item => !item.bitmap)
+    property var audioFormats: []
+    readonly property int embeddedSubtitleCount: Math.max(
+        player.subtitleTracks.length, subtitleSources.filter(item => item.kind === "embedded").length)
     property bool subtitleAiOpenAfterSources: false
     property int subtitleAiProfileIndex: 2
     property string subtitleAiTargetCode: "tr"
@@ -345,14 +349,17 @@ Popup {
     function refreshSubtitleAiExistingSources() {
         const path = currentLocalPath()
         if (path.length) subtitleAiManager.requestSubtitleSources(path)
-        else subtitleAiExistingSources = []
+        else {
+            subtitleSources = []
+            audioFormats = []
+        }
     }
     function existingSubtitleLabel(item) {
         if (!item) return lang.language === "tr" ? "Altyazı bulunamadı" : "No subtitles found"
         const kind = String(item.kind || "")
         const language = String(item.language || "und")
         const title = String(item.title || "")
-        const codec = String(item.codec || "")
+        const codec = subtitleFormat(item.codec)
         const fileName = String(item.fileName || "")
         let parts = []
         parts.push(kind === "external" ? (lang.language === "tr" ? "Dosya" : "File") : (lang.language === "tr" ? "Gömülü" : "Embedded"))
@@ -503,7 +510,8 @@ Popup {
         const track = player.audioTracks[index]
         const title = trackMetadataString(track, 0)   // QMediaMetaData::Title
         const language = trackMetadataString(track, 6) // QMediaMetaData::Language
-        const codec = trackMetadataString(track, 14) // QMediaMetaData::AudioCodec
+        const fallback = trackMetadataString(track, 14) // QMediaMetaData::AudioCodec
+        const codec = audioFormats[index] || (fallback === "Unspecified" ? "" : fallback)
         let parts = []
         if (title) parts.push(title)
         if (language && parts.indexOf(language) < 0) parts.push(language)
@@ -511,24 +519,42 @@ Popup {
         if (!parts.length) parts.push((lang.language === "tr" ? "Ses " : "Audio ") + (index + 1))
         return parts.join("  ·  ")
     }
+    function subtitleFormat(codec) {
+        const name = String(codec || "")
+        switch (name) {
+        case "hdmv_pgs_subtitle": return "PGS"
+        case "dvd_subtitle": return "VobSub"
+        case "dvb_subtitle": return "DVB"
+        case "subrip": return "SRT"
+        case "mov_text": return "TX3G"
+        case "webvtt":
+        case "vtt": return "WebVTT"
+        case "eia_608": return "CEA-608"
+        case "text": return "Text"
+        default: return name.replace(/_/g, " ").toUpperCase()
+        }
+    }
     function subtitleTrackLabel(index) {
-        if (index < 0 || index >= player.subtitleTracks.length)
+        if (index < 0 || index >= embeddedSubtitleCount)
             return lang.language === "tr" ? "Kapalı" : "Off"
         const track = player.subtitleTracks[index]
-        const title = trackMetadataString(track, 0)
-        const language = trackMetadataString(track, 6)
+        const source = subtitleSourceForTrack(index)
+        const title = trackMetadataString(track, 0) || String(source?.title || "")
+        const language = trackMetadataString(track, 6) || String(source?.language || "")
+        const codec = subtitleFormat(source?.codec)
         let parts = []
         if (title) parts.push(title)
         if (language && parts.indexOf(language) < 0) parts.push(language)
         if (!parts.length) parts.push((lang.language === "tr" ? "Altyazı " : "Subtitle ") + (index + 1))
+        if (codec && parts.indexOf(codec) < 0) parts.push(codec)
         return parts.join("  ·  ")
     }
     function subtitleSourceForTrack(index) {
-        for (const item of subtitleAiExistingSources) {
+        for (const item of subtitleSources) {
             if (String(item.kind || "") === "embedded" && Number(item.trackIndex) === index)
                 return item
         }
-        return { title: subtitleTrackLabel(index) }
+        return null
     }
     function subtitleSourceTags(item) {
         if (!item) return []
@@ -588,12 +614,7 @@ Popup {
         palette: viewer.palette
     }
     function subtitleExternalSources() {
-        const result = []
-        for (let i = 0; i < subtitleAiExistingSources.length; ++i) {
-            const item = subtitleAiExistingSources[i]
-            if (String(item.kind || "") === "external") result.push(item)
-        }
-        return result
+        return subtitleSources.filter(item => item.kind === "external")
     }
     function externalSubtitleLabel(item) {
         if (!item) return lang.language === "tr" ? "Hazır altyazı" : "Ready subtitle"
@@ -601,7 +622,8 @@ Popup {
         const language = String(item.language || "und")
         const generated = fileName.toLowerCase().indexOf(".generated.") >= 0
         const prefix = generated ? (lang.language === "tr" ? "Hazır" : "Ready") : (lang.language === "tr" ? "Dosya" : "File")
-        return prefix + "  ·  " + language + (fileName.length ? "  ·  " + fileName : "")
+        const codec = subtitleFormat(item.codec || fileName.split(".").pop())
+        return [prefix, language, fileName, codec].filter(part => part.length).join("  ·  ")
     }
     function finishTrackPreferenceRestore() {
         trackPreferenceRestoreTimer.stop()
@@ -637,13 +659,7 @@ Popup {
         refreshSubtitleAiExistingSources()
         if (!subtitleAiManager.selectedSubtitleLoading)
             previousSubtitleSource = selectedSubtitleSource
-        let source = null
-        for (const item of subtitleAiExistingSources) {
-            if (String(item.kind) === "embedded" && Number(item.trackIndex) === index) {
-                source = item
-                break
-            }
-        }
+        const source = subtitleSourceForTrack(index)
         selectedSubtitleSource = source || ({ kind: "embedded", trackIndex: index, language: "und" })
         player.activeSubtitleTrack = -1
         if (subtitleAiManager.requestEmbeddedSubtitle(path, index)) {
@@ -717,12 +733,7 @@ Popup {
         if (selectedSubtitleSource) return selectedSubtitleSource
         const index = player.activeSubtitleTrack
         if (index < 0) return null
-        for (let i = 0; i < subtitleAiExistingSources.length; ++i) {
-            const item = subtitleAiExistingSources[i]
-            if (String(item.kind || "") === "embedded" && Number(item.trackIndex) === index)
-                return item
-        }
-        return null
+        return subtitleSourceForTrack(index)
     }
     function activeSubtitleIsForcedTrack() {
         const meta = activeSubtitleSourceMetadata()
@@ -943,7 +954,7 @@ Popup {
             if (wantedSubtitle < 0) {
                 clearSubtitleSelection(true)
             } else {
-                if (player.subtitleTracks.length <= wantedSubtitle)
+                if (embeddedSubtitleCount <= wantedSubtitle)
                     return false
                 applyEmbeddedSubtitleSelection(wantedSubtitle, true)
             }
@@ -1132,23 +1143,20 @@ Popup {
 
     Connections {
         target: subtitleAiManager
-        function onSubtitleSourcesReady(mediaPath, sources) {
+        function onSubtitleSourcesReady(mediaPath, sources, audioFormats) {
             if (String(mediaPath) !== viewer.currentLocalPath()) return
-            viewer.subtitleAiExistingSources = sources
-            if (viewer.subtitleAiExistingSourceIndex >= sources.length)
-                viewer.subtitleAiExistingSourceIndex = Math.max(0, sources.length - 1)
+            viewer.subtitleSources = sources
+            viewer.audioFormats = audioFormats
+            const count = viewer.subtitleAiExistingSources.length
+            if (viewer.subtitleAiExistingSourceIndex >= count)
+                viewer.subtitleAiExistingSourceIndex = Math.max(0, count - 1)
             if (viewer.selectedSubtitleSource && String(viewer.selectedSubtitleSource.kind) === "embedded") {
-                const index = Number(viewer.selectedSubtitleSource.trackIndex)
-                for (const item of sources) {
-                    if (String(item.kind) === "embedded" && Number(item.trackIndex) === index) {
-                        viewer.selectedSubtitleSource = item
-                        break
-                    }
-                }
+                const source = viewer.subtitleSourceForTrack(Number(viewer.selectedSubtitleSource.trackIndex))
+                if (source) viewer.selectedSubtitleSource = source
             }
             if (viewer.subtitleAiOpenAfterSources) {
                 viewer.subtitleAiOpenAfterSources = false
-                if (sources.length) viewer.openSubtitleAiTranslateDialog()
+                if (count) viewer.openSubtitleAiTranslateDialog()
             }
         }
         function onEmbeddedSubtitleReady(mediaPath, trackIndex, success) {
@@ -1159,13 +1167,7 @@ Popup {
                 viewer.saveTrackPreferences()
                 return
             }
-            let source = null
-            for (const item of viewer.subtitleAiExistingSources) {
-                if (String(item.kind) === "embedded" && Number(item.trackIndex) === trackIndex) {
-                    source = item
-                    break
-                }
-            }
+            const source = viewer.subtitleSourceForTrack(trackIndex)
             viewer.selectedSubtitleSource = source || ({ kind: "embedded", trackIndex: trackIndex, language: "und" })
             viewer.previousSubtitleSource = null
             viewer.saveTrackPreferences()
@@ -1313,7 +1315,13 @@ Popup {
         id: player
         objectName: "videoMediaPlayer"
         source: !viewer.mediaReleased && viewer.currentItem ? viewer.currentItem.url : ""
-        onSourceChanged: viewer.firstVideoFrameReady = false
+        onSourceChanged: {
+            viewer.firstVideoFrameReady = false
+            viewer.subtitleSources = []
+            viewer.audioFormats = []
+            if (viewer.playbackSessionOpen)
+                Qt.callLater(viewer.refreshSubtitleAiExistingSources)
+        }
         activeSubtitleTrack: -1
         function disableNativeSubtitleTrack() {
             if (activeSubtitleTrack !== -1)
@@ -1458,14 +1466,13 @@ Popup {
         displayVideoHeight = 0
         firstVideoFrameReady = false
         subtitleAiOpenAfterSources = false
-        subtitleAiExistingSources = []
         subtitleAiManager.clearSelectedSubtitle()
         selectedSubtitleSource = null
         previousSubtitleSource = null
         prepareResumeForCurrent()
         refreshPauseMetadata()
         if (visible)
-            Qt.callLater(function() { viewer.refreshSubtitleAiExistingSources(); player.play(); filmstrip.positionViewAtIndex(currentIndex, ListView.Center) })
+            Qt.callLater(function() { player.play(); filmstrip.positionViewAtIndex(currentIndex, ListView.Center) })
     }
     onHostFullScreenChanged: {
         lastPointerSceneX = -1
@@ -1631,6 +1638,24 @@ Popup {
                         // Also handle text arriving after a track notification.
                         Qt.callLater(player.disableNativeSubtitleTrack)
                     }
+                }
+            }
+
+            BitmapSubtitleOverlay {
+                objectName: "videoBitmapSubtitleOverlay"
+                x: videoOutput.contentRect.x
+                y: videoOutput.contentRect.y
+                width: videoOutput.contentRect.width
+                height: videoOutput.contentRect.height
+                z: 4
+                visible: rectangles.length > 0
+                rectangles: {
+                    const revision = subtitleAiManager.liveRevision
+                    if (subtitleAiManager.selectedSubtitleLoading || subtitleOverlay.liveText.length
+                            || (subtitleOverlay.liveJobActive
+                                && (subtitleAiManager.busy || subtitleAiManager.liveTranslationActive)))
+                        return []
+                    return subtitleAiManager.selectedSubtitleBitmapAt(player.position)
                 }
             }
 
@@ -2134,7 +2159,7 @@ Popup {
                         }
                         ViewerTextButton {
                             label: "CC"
-                            enabled: viewer.currentLocalPath().length > 0 || player.subtitleTracks.length > 0
+                            enabled: viewer.currentLocalPath().length > 0 || viewer.embeddedSubtitleCount > 0
                             emphasized: subtitleTrackPopup.visible || player.activeSubtitleTrack >= 0 || viewer.selectedSubtitleSource !== null
                             toolTipText: (player.activeSubtitleTrack >= 0 || viewer.selectedSubtitleSource !== null)
                                          ? (viewer.lang.language === "tr" ? "Altyazı: " : "Subtitle: ") + viewer.currentSubtitleLabel()
@@ -2494,7 +2519,7 @@ Popup {
                     }
                 }
                 Repeater {
-                    model: player.subtitleTracks.length
+                    model: viewer.embeddedSubtitleCount
                     delegate: ItemDelegate {
                         required property int index
                         width: subtitleTrackColumn.width

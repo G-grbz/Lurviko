@@ -135,14 +135,14 @@ Keep a rolling installation fully updated:
 sudo pacman -Syu --needed \
   base-devel git cmake ninja extra-cmake-modules \
   qt6-base qt6-declarative qt6-multimedia qt6-networkauth qt6-svg qt6-wayland \
-  kio kservice kwallet kiconthemes karchive kwindowsystem openssl
+  kio kservice kwallet kiconthemes karchive kwindowsystem openssl ffmpeg
 ```
 
 Useful runtime helpers:
 
 ```bash
 sudo pacman -S --needed \
-  ffmpeg ffmpegthumbnailer poppler 7zip libarchive squashfs-tools \
+  ffmpegthumbnailer poppler 7zip libarchive squashfs-tools \
   mkvtoolnix-cli qt6-imageformats breeze-icons desktop-file-utils python \
   udisks2
 ```
@@ -156,6 +156,7 @@ sudo apt install --no-install-recommends \
   qt6-svg-dev qt6-svg-plugins qt6-wayland libqt6sql6-sqlite \
   libkf6kio-dev libkf6service-dev libkf6wallet-dev libkf6iconthemes-dev \
   libkf6archive-dev libkf6windowsystem-dev kio6 libssl-dev \
+  ffmpeg libavformat-dev libavcodec-dev libavutil-dev \
   qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts \
   qml6-module-qtquick-window qml6-module-qtquick-templates qml6-module-qtquick-effects \
   qml6-module-qtquick-dialogs qml6-module-qtquick-shapes qml6-module-qtqml-models \
@@ -174,7 +175,8 @@ Install the development packages providing the following CMake targets/modules. 
 | Qt 6.8+ | Quick, QuickControls2, Network, NetworkAuth, Concurrent, Widgets, DBus, Multimedia, Sql (SQLite driver) |
 | KDE Frameworks 6 | KIO, Service, Wallet, IconThemes, Archive, WindowSystem; Extra CMake Modules |
 | OpenSSL 3.2+ | Crypto development library |
-| Toolchain | CMake 3.21+, Ninja or Make, C++17 compiler |
+| FFmpeg | libavformat, libavcodec, libavutil development libraries, `ffmpeg` and `ffprobe` |
+| Toolchain | CMake 3.21+, Ninja or Make, C++17 compiler, pkg-config |
 | Runtime | Qt SVG image plugin; Qt Wayland plugin for Wayland sessions; session D-Bus |
 
 For optional previews and archive operations, install the tools in the table below. No Docker installation is required to build or run Lurviko; the CI uses disposable Arch Linux containers.
