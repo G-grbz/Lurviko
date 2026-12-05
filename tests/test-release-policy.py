@@ -5,6 +5,7 @@ import gzip
 import importlib.util
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -76,6 +77,15 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertFalse(gate.full_matrix_passed([arch]))
         self.assertFalse(gate.full_matrix_passed([arch, job(debian["name"], "Integration CI / selected suites")]))
         self.assertFalse(gate.full_matrix_passed([arch, job(debian["name"], conclusion="failure")]))
+
+    def test_reusing_full_does_not_skip_smoke_or_publish(self):
+        workflow = (REPO / ".github/workflows/release.yml").read_text()
+        for name, required in (("smoke", ("package",)), ("release", ("package", "smoke"))):
+            with self.subTest(job=name):
+                job = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  \w+:|\Z)", workflow).group(1)
+                condition = re.search(r"(?m)^    if: (.+)$", job).group(1)
+                expected = " && ".join(f"needs.{dependency}.result == 'success'" for dependency in required)
+                self.assertEqual(condition, f"${{{{ !cancelled() && {expected} }}}}")
 
     def test_malformed_versions_are_rejected(self):
         cmake = "project(Lurviko VERSION 1.3.2 LANGUAGES CXX)"

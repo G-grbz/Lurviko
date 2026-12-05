@@ -146,6 +146,9 @@ jobs:
   smoke:
     name: Install and launch ${{ matrix.name }}
     needs: package
+    # A successful package can reuse Full from the main run. Evaluate the
+    # direct dependency even when that optional upstream job was skipped.
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
     runs-on: ubuntu-latest
     container: ${{ matrix.image }}
     timeout-minutes: 30
@@ -190,6 +193,7 @@ jobs:
   release:
     name: Publish release
     needs: [package, smoke]
+    if: ${{ !cancelled() && needs.package.result == 'success' && needs.smoke.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

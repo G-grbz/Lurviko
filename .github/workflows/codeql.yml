@@ -34,6 +34,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - name: Resolve checkout inside the container
+        id: checkout_path
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git rev-parse --is-inside-work-tree
+          echo "path=$PWD" >> "$GITHUB_OUTPUT"
       - name: Install build dependencies
         run: bash .github/scripts/install-arch-deps.sh
       - uses: actions/cache/restore@v5
@@ -67,6 +73,7 @@ jobs:
         uses: github/codeql-action/analyze@v4
         with:
           category: /language:c-cpp
+          checkout_path: ${{ steps.checkout_path.outputs.path }}
   scripts:
     name: Python and GitHub Actions security analysis
     runs-on: ubuntu-latest
