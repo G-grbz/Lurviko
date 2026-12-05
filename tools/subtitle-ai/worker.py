@@ -80,6 +80,22 @@ def runtime_ready(*, translation_only: bool = False) -> bool:
         return False
 
 
+def _has_safe_filelock() -> bool:
+    # pip --target can leave older metadata beside the new package. Check the
+    # imported version in a fresh interpreter so the worker cannot retain the
+    # old module in memory while replacing its files.
+    check = subprocess.run(
+        [sys.executable, "-I", "-c",
+         "import sys; sys.path[:] = sys.argv[1:]; import filelock; print(filelock.__version__)",
+         *sys.path],
+        capture_output=True, text=True, check=False, timeout=10,
+    )
+    if check.returncode != 0:
+        return False
+    version = re.fullmatch(r"(\d+)\.(\d+)\.\d+(?:\.post\d+)?(?:\+[\w.-]+)?", check.stdout.strip())
+    return bool(version and tuple(map(int, version.groups())) >= (4, 3))
+
+
 def _private_cuda_lib_dirs(vendor: Path) -> list[Path]:
     return [
         vendor / "nvidia" / "cublas" / "lib",
@@ -160,7 +176,8 @@ def bootstrap_runtime(vendor: Path, *, translation_only: bool = False) -> None:
     if sys.version_info < (3, 11):
         from gfile_subtitle_ai.core import ui_text
         raise RuntimeError(ui_text("error_python_version"))
-    packages_ready = runtime_ready(translation_only=translation_only)
+    filelock_ready = _has_safe_filelock()
+    packages_ready = filelock_ready and runtime_ready(translation_only=translation_only)
     auto_install = os.environ.get("LURVIKO_SUBTITLE_AI_AUTO_INSTALL", "0").strip().lower() in {"1", "true", "yes", "on"}
 
     if not packages_ready and auto_install:
@@ -173,8 +190,8 @@ def bootstrap_runtime(vendor: Path, *, translation_only: bool = False) -> None:
             emit("log", message=f"Lurviko Subtitle AI: Python paketleri {vendor} dizinine kuruluyor.")
             # A partial target may already contain namespace directories (e.g.
             # nvidia). Pip must merge/replace these when repairing an incomplete
-            # runtime, using only approved, hash-locked versions. Ready runtimes
-            # never reach this branch and are not upgraded.
+            # runtime, using only approved, hash-locked versions. This also
+            # replaces an older FileLock in an otherwise complete runtime.
             cmd = [
                 sys.executable, "-m", "pip", "install", "--upgrade", "--isolated", "--disable-pip-version-check",
                 "--no-warn-conflicts", "--ignore-installed", "--require-hashes", "--only-binary=:all:",
@@ -187,6 +204,11 @@ def bootstrap_runtime(vendor: Path, *, translation_only: bool = False) -> None:
                 raise RuntimeError(f"Python çalışma ortamı kurulamadı. {tail}")
             if str(vendor) not in sys.path:
                 sys.path.insert(0, str(vendor))
+            filelock_ready = _has_safe_filelock()
+
+    if not filelock_ready or not runtime_ready(translation_only=translation_only):
+        from gfile_subtitle_ai.core import ui_text
+        raise RuntimeError(ui_text("error_runtime_permission"))
 
     # Do this even when the Python packages were already present.  The old
     # implementation returned above and therefore never installed CUBLAS/CUDNN.
@@ -199,9 +221,6 @@ def bootstrap_runtime(vendor: Path, *, translation_only: bool = False) -> None:
         os.environ["LURVIKO_SUBTITLE_AI_PRIVATE_CUDA_READY"] = "0"
         emit("log", message="Lurviko Subtitle AI: CUDA runtime kullanılamıyor; CPU fallback etkin.")
 
-    if not runtime_ready(translation_only=translation_only):
-        from gfile_subtitle_ai.core import ui_text
-        raise RuntimeError(ui_text("error_runtime_permission"))
     emit("log", message="Lurviko Subtitle AI: çalışma ortamı hazır.")
 
 

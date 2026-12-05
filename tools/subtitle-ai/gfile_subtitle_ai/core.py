@@ -348,13 +348,13 @@ _UI_TEXT = {
     "error_translation_same_language": "Source and target languages are identical: {language}",
     "error_translation_target_unsupported": "Unsupported target language: {language}",
     "error_ffmpeg_missing": "FFmpeg was not found. Install ffmpeg and ffprobe.",
-    "error_runtime_permission": "AI packages are missing. Enable AI downloads in the subtitle dialog, or supply your own runtime.",
+    "error_runtime_permission": "AI packages are missing or need an update. Enable AI downloads in the subtitle dialog, or supply a current runtime.",
     "error_python_version": "Subtitle AI requires Python 3.11 or newer.",
     "error_model_permission": "The selected model is not cached. Enable AI downloads in the subtitle dialog.",
     "error_model_revision": "An immutable commit revision is required for custom model {model}.",
 }
 _UI_TEXT_TR.update({
-    "error_runtime_permission": "AI paketleri eksik. Altyazı penceresinde AI indirmelerine izin verin veya kendi çalışma ortamınızı sağlayın.",
+    "error_runtime_permission": "AI paketleri eksik veya güncelleme gerekiyor. Altyazı penceresinde AI indirmelerine izin verin veya güncel bir çalışma ortamı sağlayın.",
     "error_python_version": "Altyazı AI için Python 3.11 veya daha yeni bir sürüm gerekli.",
     "error_model_permission": "Seçilen model önbellekte yok. Altyazı penceresinde AI indirmelerine izin verin.",
     "error_model_revision": "Özel {model} modeli için sabit bir commit sürümü gerekli.",

@@ -41,6 +41,7 @@ class DownloadPolicyTests(unittest.TestCase):
 
     def test_missing_runtime_never_installs_without_permission(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True), \
+                patch.object(worker, "_has_safe_filelock", return_value=False), \
                 patch.object(worker, "runtime_ready", return_value=False), \
                 patch.object(worker, "_ensure_private_cuda_runtime", return_value=False), \
                 patch.object(worker.subprocess, "run") as command:
@@ -51,6 +52,7 @@ class DownloadPolicyTests(unittest.TestCase):
     def test_approved_runtime_install_uses_only_hash_checked_wheels(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.dict(os.environ, {"LURVIKO_SUBTITLE_AI_AUTO_INSTALL": "1"}, clear=True), \
+                patch.object(worker, "_has_safe_filelock", return_value=True), \
                 patch.object(worker, "runtime_ready", side_effect=[False, True]), \
                 patch.object(worker, "_ensure_private_cuda_runtime", return_value=False), \
                 patch.object(worker.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "")) as command:
@@ -63,11 +65,30 @@ class DownloadPolicyTests(unittest.TestCase):
 
     def test_ready_runtime_is_not_upgraded_even_with_permission(self):
         with patch.dict(os.environ, {"LURVIKO_SUBTITLE_AI_AUTO_INSTALL": "1"}, clear=True), \
+                patch.object(worker, "_has_safe_filelock", return_value=True), \
                 patch.object(worker, "runtime_ready", return_value=True), \
                 patch.object(worker, "_ensure_private_cuda_runtime", return_value=False), \
                 patch.object(worker.subprocess, "run") as command:
             worker.bootstrap_runtime(Path("/unused"), translation_only=True)
             command.assert_not_called()
+
+    def test_cached_runtime_with_older_filelock_is_upgraded_after_opt_in(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"LURVIKO_SUBTITLE_AI_AUTO_INSTALL": "1"}, clear=True), \
+                patch.object(worker, "_has_safe_filelock", side_effect=[False, True]), \
+                patch.object(worker, "runtime_ready", return_value=True), \
+                patch.object(worker, "_ensure_private_cuda_runtime", return_value=False), \
+                patch.object(worker.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "")) as command:
+            worker.bootstrap_runtime(Path(directory))
+            self.assertIn("--require-hashes", command.call_args.args[0])
+            self.assertIn(str(ENGINE / "requirements.txt"), command.call_args.args[0])
+
+    def test_filelock_probe_requires_a_patched_stable_version(self):
+        for version, expected in (("4.2.1", False), ("4.3.0rc1", False), ("4.3.3", True), ("5.0.0", True)):
+            with self.subTest(version=version), patch.object(
+                worker.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, version)
+            ):
+                self.assertIs(worker._has_safe_filelock(), expected)
 
     def test_gpu_install_requires_permission_and_a_hash_lock(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True), \

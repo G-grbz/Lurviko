@@ -33,11 +33,10 @@ Package installation and remote model downloads default to disabled. Enable
 the download checkbox in the subtitle dialog to allow them; the permission is
 saved and can be revoked there. Newly provisioned packages use exact versions
 and SHA256 hashes from `requirements.txt`, `requirements-translation.txt` and
-optional `requirements-gpu.txt`. Pip uses `--require-hashes --only-binary=:all:`
-and PyPI; no source build or unconditional upgrade occurs. Python 3.11+ is
-required. Existing user-managed runtimes are not automatically upgraded.
-An approved install repairs an incomplete vendor directory with the locked
-versions; pip's target replacement flag is used only for that repair.
+optional `requirements-gpu.txt`. Pip installs hash-verified PyPI wheels.
+Subtitle AI requires Python 3.11 or newer and a patched FileLock runtime.
+With downloads enabled, the worker repairs an incomplete runtime or upgrades
+an older FileLock using the locked packages in the private vendor directory.
 
 For headless use, explicitly set `LURVIKO_SUBTITLE_AI_AUTO_INSTALL=1` for
 missing-package installation and `LURVIKO_SUBTITLE_AI_ALLOW_MODEL_DOWNLOAD=1`
