@@ -72,8 +72,9 @@ cmake -S "$repo" -B "$work" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
   -DCMAKE_INSTALL_LIBEXECDIR=lib/lurviko \
   -DLURVIKO_PACKAGED_BUILD=ON \
+  -DLURVIKO_ENABLE_NATIVE_PACKAGES=OFF -DLURVIKO_QML_BYTECODE_ONLY=OFF \
   -DLURVIKO_INSTALL_SYSTEM_FILEMANAGER1=OFF
-cmake --build "$work" --parallel "${LURVIKO_PACKAGE_JOBS:-2}"
+time cmake --build "$work" --parallel "${LURVIKO_PACKAGE_JOBS:-2}"
 DESTDIR="$appdir" cmake --install "$work"
 test -x "$appdir/usr/bin/lurviko"
 test -f "$appdir/usr/share/applications/lurviko.desktop"
@@ -176,7 +177,7 @@ export LURVIKO_REAL_QMAKE="$QMAKE"
 export LURVIKO_QT_FILTER_PLUGINS="$qt_plugin_filter_root/plugins"
 export QMAKE="$qt_plugin_filter_root/qmake"
 echo 'AppImage SQL drivers: libqsqlite.so only (isolated Qt plugin view)' >&2
-(cd "$output" && "$linuxdeploy" --appdir "$appdir" \
+(cd "$output" && time "$linuxdeploy" --appdir "$appdir" \
   --executable "$appdir/usr/lib/lurviko/lurviko-access-helper" \
   --executable "$appdir/usr/bin/kioworker" \
   "${extra_libraries[@]}" \

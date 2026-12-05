@@ -388,8 +388,11 @@ int main(int argc, char **argv) {
     test_input = repo / "tests/qml" / os.environ.get("LURVIKO_QML_TEST_FILE", "")
     # KIO menu/rename jobs require a session bus even without a desktop. Keep
     # it private to the isolated test settings rather than using the host bus.
+    # The full suite shares the runner with an independent integration
+    # harness in CI. Individual QML assertions retain their own deadlines.
+    timeout = 300 if test_input.is_dir() else 240
     result = session_cleanup.run(["dbus-run-session", "--", str(root / "qml-tests"), "-input", str(test_input),
-                            "-o", f"{report},txt"], env=environment, timeout=240)
+                            "-o", f"{report},txt"], env=environment, timeout=timeout)
     output = report.read_text() if report.exists() else "No test report was produced."
     if os.environ.get("LURVIKO_QML_TEST_REPORT"):
         Path(os.environ["LURVIKO_QML_TEST_REPORT"]).write_text(output)

@@ -51,6 +51,25 @@ if(_lurviko_term_mode STREQUAL "OFF")
     return()
 endif()
 
+# CI can restore the pinned engine's static archive and headers independently
+# of the application. Source and package builds use the Zig build by default.
+set(LURVIKO_GHOSTTY_VT_PREBUILT "" CACHE PATH "Directory containing a CI-built Ghostty VT archive and headers")
+if(LURVIKO_GHOSTTY_VT_PREBUILT)
+    if(NOT EXISTS "${LURVIKO_GHOSTTY_VT_PREBUILT}/lib/libghostty-vt.a"
+       OR NOT EXISTS "${LURVIKO_GHOSTTY_VT_PREBUILT}/include/ghostty/vt.h")
+        message(FATAL_ERROR "Incomplete prebuilt Ghostty VT directory: ${LURVIKO_GHOSTTY_VT_PREBUILT}")
+    endif()
+    add_library(ghostty-vt-static STATIC IMPORTED GLOBAL)
+    set_target_properties(ghostty-vt-static PROPERTIES
+        IMPORTED_LOCATION "${LURVIKO_GHOSTTY_VT_PREBUILT}/lib/libghostty-vt.a"
+        INTERFACE_INCLUDE_DIRECTORIES "${LURVIKO_GHOSTTY_VT_PREBUILT}/include"
+        INTERFACE_COMPILE_DEFINITIONS GHOSTTY_STATIC
+    )
+    set(LURVIKO_HAS_EMBEDDED_TERMINAL ON)
+    message(STATUS "Embedded terminal: using cached libghostty-vt ${LURVIKO_GHOSTTY_VT_VERSION}")
+    return()
+endif()
+
 # --- Zig ---------------------------------------------------------------------
 if(NOT ZIG_EXECUTABLE)
     find_program(ZIG_EXECUTABLE zig

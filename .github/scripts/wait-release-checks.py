@@ -11,17 +11,27 @@ from urllib.parse import urlencode
 WORKFLOWS = ("ci.yml", "codeql.yml")
 
 
-def successful_run(payload, sha):
+def latest_push_run(payload, sha):
     runs = [run for run in payload["workflow_runs"]
             if run["head_sha"] == sha and run["head_branch"] == "main" and run["event"] == "push"]
-    if not runs:
-        return False
-    run = max(runs, key=lambda item: item["id"])
-    if run["status"] != "completed":
+    return max(runs, key=lambda item: item["id"], default=None)
+
+
+def successful_run(payload, sha):
+    run = latest_push_run(payload, sha)
+    if run is None or run["status"] != "completed":
         return False
     if run["conclusion"] != "success":
         raise RuntimeError(f"Required check did not pass: {run.get('html_url', run['id'])} ({run['conclusion']})")
     return True
+
+
+def full_matrix_passed(jobs):
+    complete = {"Arch Linux / Qt 6 / KDE Frameworks 6", "Debian 13 / Qt 6.8 (minimum supported Qt)"}
+    passed = {job["name"] for job in jobs if job["conclusion"] == "success"
+              and any(step["name"] == "Full CI / all suites" and step["conclusion"] == "success"
+                      for step in job["steps"])}
+    return complete <= passed
 
 
 def api(endpoint):
@@ -38,8 +48,9 @@ def wait_for_checks(repository, sha, timeout=4200, interval=20, fetch=api):
     deadline = time.monotonic() + timeout
     previous = None
     while True:
-        pending = [workflow for workflow in WORKFLOWS if not successful_run(
-            fetch(f"repos/{repository}/actions/workflows/{workflow}/runs?{query}"), sha)]
+        checks = {workflow: fetch(f"repos/{repository}/actions/workflows/{workflow}/runs?{query}")
+                  for workflow in WORKFLOWS}
+        pending = [workflow for workflow in WORKFLOWS if not successful_run(checks[workflow], sha)]
         if not pending:
             # CodeQL analysis jobs can succeed while reporting findings. Do not
             # publish over an open finding just because the workflow is green.
@@ -47,7 +58,7 @@ def wait_for_checks(repository, sha, timeout=4200, interval=20, fetch=api):
             if alerts:
                 raise RuntimeError("Open CodeQL findings require review before publication")
             print(f"Build/tests and CodeQL passed for {sha}; no open CodeQL findings.", flush=True)
-            return
+            return latest_push_run(checks["ci.yml"], sha)["id"]
         if pending != previous:
             print(f"Waiting for existing commit checks: {', '.join(pending)}", flush=True)
             previous = pending
@@ -59,4 +70,8 @@ def wait_for_checks(repository, sha, timeout=4200, interval=20, fetch=api):
 if __name__ == "__main__":
     if os.environ.get("GITHUB_REF_TYPE") != "tag":
         raise SystemExit("Select a version tag; publish its commit to main before creating the release.")
-    wait_for_checks(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_SHA"])
+    repository = os.environ["GITHUB_REPOSITORY"]
+    run_id = wait_for_checks(repository, os.environ["GITHUB_SHA"])
+    jobs = api(f"repos/{repository}/actions/runs/{run_id}/jobs?filter=latest&per_page=100")["jobs"]
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
+        print("full_covered=" + str(full_matrix_passed(jobs)).lower(), file=outputs)

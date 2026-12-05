@@ -8,6 +8,7 @@ Image {
     // screen. Oversampling them 3–4x and then enabling mipmaps softened thin
     // strokes, reduced color saturation and looked uneven at small sizes.
     readonly property real effectiveDpr: Math.max(1.0, Screen.devicePixelRatio)
+    property int minimumSourceExtent: 1
 
     // Layouts briefly expose zero/one-pixel geometry before their first polish.
     // QtSvg can round filtered artwork's intermediate bounds to 0x0 at that
@@ -17,16 +18,16 @@ Image {
         const sourceName = String(icon.source)
         // Providers already bound their rendering and folderart deliberately
         // returns a transparent pixel until the layout has usable geometry.
-        const minimum = (sourceName.indexOf("image://") !== 0 || sourceName.indexOf("image://fileart/") === 0)
-                        && /\.svgz?$/i.test(sourceName) ? 16 : 1
+        const svgMinimum = (sourceName.indexOf("image://") !== 0 || sourceName.indexOf("image://fileart/") === 0)
+                           && /\.svgz?$/i.test(sourceName) ? 16 : 1
+        const minimum = Math.max(minimumSourceExtent, svgMinimum)
         var pixels = Number(value) * effectiveDpr
         if (!isFinite(pixels) || pixels <= 0)
             return minimum
         return Math.max(minimum, Math.min(512, Math.round(pixels)))
     }
 
-    sourceSize.width: safeSourceExtent(width)
-    sourceSize.height: safeSourceExtent(height)
+    sourceSize: Qt.size(safeSourceExtent(width), safeSourceExtent(height))
     fillMode: Image.PreserveAspectFit
     smooth: true
     mipmap: false

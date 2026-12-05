@@ -3,7 +3,9 @@
 # Run as root inside a disposable debian:trixie container.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
+if [[ ${LURVIKO_APT_INDEX_READY:-0} != 1 ]]; then
+  apt-get update
+fi
 apt-get install -y --no-install-recommends \
   build-essential cmake ninja-build extra-cmake-modules pkg-config git ca-certificates file \
   dpkg-dev patchelf squashfs-tools zsync curl xz-utils binutils \
@@ -17,4 +19,4 @@ apt-get install -y --no-install-recommends \
   qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts \
   qml6-module-qtquick-window qml6-module-qtquick-templates qml6-module-qtquick-effects \
   qml6-module-qtquick-dialogs qml6-module-qtquick-shapes qml6-module-qtqml-models \
-  qml6-module-qtqml-workerscript qml6-module-qtcore qml6-module-qtmultimedia
+  qml6-module-qtqml-workerscript qml6-module-qtcore qml6-module-qtmultimedia "$@"

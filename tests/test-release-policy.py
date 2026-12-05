@@ -65,6 +65,18 @@ class ReleaseGateTests(unittest.TestCase):
             gate.wait_for_checks("owner/repo", SHA, timeout=0,
                                  fetch=lambda _: {"workflow_runs": []})
 
+    def test_only_two_completed_full_suites_can_be_reused(self):
+        def job(name, suite="Full CI / all suites", conclusion="success"):
+            return {"name": name, "conclusion": conclusion,
+                    "steps": [{"name": suite, "conclusion": conclusion}]}
+
+        arch = job("Arch Linux / Qt 6 / KDE Frameworks 6")
+        debian = job("Debian 13 / Qt 6.8 (minimum supported Qt)")
+        self.assertTrue(gate.full_matrix_passed([arch, debian]))
+        self.assertFalse(gate.full_matrix_passed([arch]))
+        self.assertFalse(gate.full_matrix_passed([arch, job(debian["name"], "Integration CI / selected suites")]))
+        self.assertFalse(gate.full_matrix_passed([arch, job(debian["name"], conclusion="failure")]))
+
     def test_malformed_versions_are_rejected(self):
         cmake = "project(Lurviko VERSION 1.3.2 LANGUAGES CXX)"
         self.assertEqual(archive.release_version("v1.3.2", cmake), "1.3.2")

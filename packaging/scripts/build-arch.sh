@@ -8,16 +8,19 @@ output="${1:-${repo}/dist}"
 mkdir -p "$output"
 output="$(cd "$output" && pwd)"
 [[ $EUID -eq 0 ]] || { echo 'Run as root inside a disposable Arch container (makepkg runs as a build user).' >&2; exit 2; }
-pacman -Syu --noconfirm --needed base-devel git sudo >/dev/null
 # Install depends + makedepends declared by the recipe itself.
 mapfile -t packages < <(bash -c 'source "$1"; printf "%s\n" "${depends[@]}" "${makedepends[@]}"' _ "$repo/packaging/arch/PKGBUILD" | sed -E 's/[<>=].*//')
-pacman -S --noconfirm --needed "${packages[@]}" >/dev/null
+sync_flags=-Syu
+if [[ ${LURVIKO_PACMAN_INDEX_READY:-0} == 1 ]]; then
+  sync_flags=-S
+fi
+time pacman "$sync_flags" --noconfirm --needed base-devel git sudo "${packages[@]}" >/dev/null
 id builder >/dev/null 2>&1 || useradd -m builder
 work="$(mktemp -d /tmp/lurviko-arch.XXXXXX)"
 cp "$repo/packaging/arch/PKGBUILD" "$repo/packaging/arch/lurviko.install" "$work/"
 mkdir -p "$work/out"
 chown -R builder "$work"
-su builder -c "cd '$work' && LURVIKO_SOURCE_DIR='$repo' PKGDEST='$work/out' MAKEFLAGS='-j${LURVIKO_PACKAGE_JOBS:-2}' makepkg --nocheck --noconfirm --cleanbuild"
+time su builder -c "cd '$work' && LURVIKO_SOURCE_DIR='$repo' PKGDEST='$work/out' MAKEFLAGS='-j${LURVIKO_PACKAGE_JOBS:-2}' makepkg --nocheck --noconfirm --cleanbuild"
 shopt -s nullglob
 built=("$work"/out/lurviko-*.pkg.tar.zst)
 (( ${#built[@]} == 1 )) || { echo "Expected exactly one Arch package, got: ${built[*]}" >&2; exit 1; }

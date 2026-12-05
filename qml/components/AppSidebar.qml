@@ -762,6 +762,9 @@ Rectangle {
                         spacing: 8
                         CrispIcon {
                             objectName: "sidebarDisksHeadingIcon"
+                            // Keep the decode floor during the compact glyph
+                            // to filtered SVG switch at a 13 px display size.
+                            minimumSourceExtent: 16
                             source: sidebar.sidebarModeIcon("drive.svg", "")
                             Layout.preferredWidth: AppTheme.sidebarSectionIconPixels
                             Layout.preferredHeight: AppTheme.sidebarSectionIconPixels
@@ -848,6 +851,7 @@ Rectangle {
                         spacing: 8
                         CrispIcon {
                             objectName: "sidebarImagesHeadingIcon"
+                            minimumSourceExtent: 16
                             source: sidebar.sidebarModeIcon("drive-optical.svg", "")
                             Layout.preferredWidth: AppTheme.sidebarSectionIconPixels
                             Layout.preferredHeight: AppTheme.sidebarSectionIconPixels

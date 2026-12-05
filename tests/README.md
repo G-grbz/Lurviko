@@ -4,6 +4,8 @@ Run commands from the repository root. Tests use temporary data/configuration wh
 
 ## Automated CI checks
 
+[CI levels, timing baseline and suite selection](../docs/ci-infrastructure.md)
+
 `python3 tests/run-chapter-tests.py` generates MKV/MP4 fixtures and checks embedded chapter timestamps/titles, Unicode, caching and probe cancellation. With `LURVIKO_CHAPTER_QPA=wayland`, it additionally exercises the actual VideoViewer chapter menu, seeking while paused, fullscreen and Escape; the preview is saved to `/tmp/lurviko-video-chapters.png`.
 
 `python3 tests/run-branding-tests.py` verifies the rename using isolated legacy configuration/data/cache, an actual encrypted vault, collision backups and symlink rejection. It also checks release-version comparison, stable tags and official GitHub URL validation without network access.

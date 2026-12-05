@@ -23,10 +23,10 @@ cmake -S "$repo" -B "$work" -G Ninja \
   -DLURVIKO_ENABLE_NATIVE_PACKAGES=ON \
   -DLURVIKO_QML_BYTECODE_ONLY="${LURVIKO_QML_BYTECODE_ONLY:-ON}" \
   -DCMAKE_INSTALL_LIBEXECDIR=lib/lurviko
-cmake --build "$work" --parallel "${LURVIKO_PACKAGE_JOBS:-2}"
+time cmake --build "$work" --parallel "${LURVIKO_PACKAGE_JOBS:-2}"
 # CPack's staging tree stays in the work directory; only packages reach $output.
 rm -rf "$work/cpack"
-(cd "$work" && cpack -G "$generator" -B "$work/cpack" --verbose)
+(cd "$work" && time cpack -G "$generator" -B "$work/cpack" --verbose)
 shopt -s nullglob
 staged=("$work"/cpack/lurviko*."$kind")
 (( ${#staged[@]} > 0 )) || { echo "CPack created no .$kind package" >&2; exit 1; }

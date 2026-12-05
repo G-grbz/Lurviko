@@ -26,6 +26,8 @@ jobs:
     name: Reuse commit checks
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    outputs:
+      full_covered: ${{ steps.verify.outputs.full_covered }}
     permissions:
       contents: read
       actions: read
@@ -35,13 +37,26 @@ jobs:
         with:
           persist-credentials: false
       - name: Wait for this commit's existing build, tests and CodeQL
+        id: verify
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/wait-release-checks.py
 
+  full:
+    name: Full tests for the release commit
+    needs: verify
+    if: needs.verify.outputs.full_covered != 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      full: true
+
   package:
     name: Build ${{ matrix.name }}
-    needs: verify
+    needs: [verify, full]
+    if: >-
+      ${{ !cancelled() && needs.verify.result == 'success' &&
+          (needs.full.result == 'success' ||
+           (needs.full.result == 'skipped' && needs.verify.outputs.full_covered == 'true')) }}
     runs-on: ubuntu-latest
     container: ${{ matrix.image }}
     timeout-minutes: 90
@@ -49,12 +64,9 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - name: AppImage
+          - name: Debian packages
             image: debian:trixie
-            artifact: appimage
-          - name: deb
-            image: debian:trixie
-            artifact: deb
+            artifact: debian
           - name: rpm
             image: fedora:43
             artifact: rpm
@@ -83,40 +95,51 @@ jobs:
           version="$(sed -nE 's/^project\(Lurviko VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)"
           [[ "$RELEASE_TAG" =~ ^(Lurviko[-_])?v?${version//./\\.}$ ]] || {
             echo "Tag $RELEASE_TAG does not match project version $version" >&2; exit 1; }
-      - name: Build the AppImage
-        if: matrix.artifact == 'appimage'
+      - name: Install Debian packaging dependencies
+        if: matrix.artifact == 'debian'
+        run: LURVIKO_APT_INDEX_READY=1 bash packaging/scripts/deps/debian.sh
+      - name: Build the .deb
+        if: matrix.artifact == 'debian'
+        run: bash packaging/scripts/build-native.sh deb dist
+      - name: Assemble the AppImage from the shared Debian build tree
+        if: matrix.artifact == 'debian'
         run: |
-          bash packaging/scripts/deps/debian.sh
           tools="$(bash packaging/scripts/fetch-appimage-tools.sh /tmp/appimage-tools | tail -1)"
           export PATH="$tools:$PATH" APPIMAGE_EXTRACT_AND_RUN=1
           export LURVIKO_APPDIR=/tmp/lurviko-AppDir
           bash packaging/scripts/build-appimage.sh dist
-      - name: Build the .deb
-        if: matrix.artifact == 'deb'
-        run: |
-          bash packaging/scripts/deps/debian.sh
-          bash packaging/scripts/build-native.sh deb dist
+      - name: Install Fedora packaging dependencies
+        if: matrix.artifact == 'rpm'
+        run: bash packaging/scripts/deps/fedora.sh
       - name: Build the .rpm
         if: matrix.artifact == 'rpm'
-        run: |
-          bash packaging/scripts/deps/fedora.sh
-          bash packaging/scripts/build-native.sh rpm dist
+        run: bash packaging/scripts/build-native.sh rpm dist
       - name: Build the Arch package
         if: matrix.artifact == 'arch'
-        run: bash packaging/scripts/build-arch.sh dist
-      - name: Keep only the release files
-        run: |
-          shopt -s nullglob
-          mkdir -p upload
-          for file in dist/*.AppImage dist/*.AppImage.zsync dist/*.deb dist/*.rpm dist/*.pkg.tar.zst; do
-            cp "$file" upload/
-          done
-          ls -la upload
-          test -n "$(ls upload)"
+        run: LURVIKO_PACMAN_INDEX_READY=1 bash packaging/scripts/build-arch.sh dist
       - uses: actions/upload-artifact@v7
+        if: matrix.artifact == 'debian'
+        with:
+          name: package-deb
+          path: dist/*.deb
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        if: matrix.artifact == 'debian'
+        with:
+          name: package-appimage
+          path: |
+            dist/*.AppImage
+            dist/*.AppImage.zsync
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        if: matrix.artifact != 'debian'
         with:
           name: package-${{ matrix.artifact }}
-          path: upload/*
+          path: |
+            dist/*.rpm
+            dist/*.pkg.tar.zst
           if-no-files-found: error
           retention-days: 7
 

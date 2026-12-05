@@ -36,6 +36,25 @@ jobs:
           persist-credentials: false
       - name: Install build dependencies
         run: bash .github/scripts/install-arch-deps.sh
+      - uses: actions/cache/restore@v5
+        with:
+          path: .ci-cache/ghostty
+          key: lurviko-ghostty-v1-${{ runner.arch }}-arch-${{ hashFiles('cmake/LurvikoEmbeddedTerminal.cmake', 'packaging/scripts/fetch-zig.sh') }}
+      - name: Configure and build Ghostty outside the CodeQL tracer
+        run: |
+          engine="$PWD/.ci-cache/ghostty"
+          if [[ -f "$engine/lib/libghostty-vt.a" && -f "$engine/include/ghostty/vt.h" ]]; then
+            terminal_args=("-DLURVIKO_GHOSTTY_VT_PREBUILT=$engine")
+          else
+            zig="$(bash packaging/scripts/fetch-zig.sh)"
+            terminal_args=("-DZIG_EXECUTABLE=$zig")
+          fi
+          cmake -S . -B build-codeql -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" \
+            -DLURVIKO_EMBEDDED_TERMINAL=ON "${terminal_args[@]}"
+          if [[ "${terminal_args[0]}" == -DZIG_EXECUTABLE=* ]]; then
+            cmake --build build-codeql --target zig_build_lib_vt --parallel 4
+          fi
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
         with:
@@ -43,9 +62,7 @@ jobs:
           build-mode: manual
           queries: security-extended
       - name: Build the complete application for analysis
-        run: |
-          cmake -S . -B build-codeql -G Ninja -DCMAKE_BUILD_TYPE=Release -DLURVIKO_EMBEDDED_TERMINAL=ON
-          cmake --build build-codeql --parallel 2
+        run: cmake --build build-codeql --parallel 4
       - name: Analyze
         uses: github/codeql-action/analyze@v4
         with:

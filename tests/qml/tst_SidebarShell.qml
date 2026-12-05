@@ -133,9 +133,12 @@ Item {
         }
         function test_expanded_width_follows_icon_size() {
             const saved = AppTheme.settings.systemSidebarIconSize
+            const heading = findChild(shell.panel, "sidebarDisksHeadingIcon")
+            verify(heading)
             try {
                 AppTheme.setSystemSidebarIconSize(16)
                 const small = shell.expandedWidth
+                verify(heading.sourceSize.width >= 16 && heading.sourceSize.height >= 16)
                 AppTheme.setSystemSidebarIconSize(96)
                 const medium = shell.expandedWidth
                 AppTheme.setSystemSidebarIconSize(128)
@@ -144,6 +147,8 @@ Item {
                 verify(small < medium && medium < large, small + " < " + medium + " < " + large)
                 verify(large <= shell.maximumExpandedWidth)
                 verify(small < 248, "Small icons give a slimmer sidebar than the old fixed width")
+                compare(heading.width, AppTheme.sidebarSectionIconPixels)
+                verify(heading.sourceSize.width >= 16 && heading.sourceSize.height >= 16)
             } finally {
                 AppTheme.setSystemSidebarIconSize(saved)
             }

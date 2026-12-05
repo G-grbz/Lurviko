@@ -2,84 +2,138 @@ name: Build and tests
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   pull_request:
+  schedule:
+    - cron: '41 3 * * 1'
   workflow_dispatch:
+    inputs:
+      full:
+        description: Run the complete Arch and Debian suites
+        type: boolean
+        default: true
   workflow_call:
+    inputs:
+      full:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  debian-qt68:
-    name: Debian 13 / Qt 6.8 (minimum supported Qt)
+  plan:
+    name: Select tests
     runs-on: ubuntu-latest
-    container: debian:trixie
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: bash
+    outputs:
+      groups: ${{ steps.select.outputs.groups }}
+      platforms: ${{ steps.select.outputs.platforms }}
+      complete: ${{ steps.select.outputs.complete }}
     steps:
-      - name: Bootstrap the container
-        run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install build and test dependencies
+          fetch-depth: 0
+      - name: Quick CI / static checks
+        run: PYTHONDONTWRITEBYTECODE=1 python3 .github/scripts/run-ci-tests.py --suites quick
+      - name: Select integration suites
+        id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          FULL: ${{ inputs.full || github.event_name == 'schedule' }}
         run: |
-          bash packaging/scripts/deps/debian.sh
-          apt-get install -y --no-install-recommends xvfb xauth dbus dbus-x11 ffmpeg 7zip \
-            libarchive-tools zstd unzip desktop-file-utils python3 python3-pytest python3-cryptography \
-            breeze-icon-theme fonts-dejavu-core qml6-module-qttest
-      - name: Build and test as an unprivileged user
-        run: |
-          useradd -m tester
-          chown -R tester "$GITHUB_WORKSPACE"
-          su tester -c "cd '$GITHUB_WORKSPACE' && bash packaging/scripts/fetch-zig.sh \
-            && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLURVIKO_EMBEDDED_TERMINAL=ON \
-            && cmake --build build --parallel 4 \
-            && LURVIKO_TEST_BUILD_DIR=\"\$PWD/build\" bash .github/scripts/run-qt68-tests.sh"
+          mode=quick
+          if [[ "$FULL" == true ]]; then
+            mode=full
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request ||
+                  ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ) ]]; then
+            mode=integration
+          fi
+          python3 .github/scripts/ci-plan.py --mode "$mode" --base "$BASE" | tee -a "$GITHUB_OUTPUT"
 
-  linux:
-    name: Arch Linux / Qt 6 / KDE Frameworks 6
+  build:
+    name: ${{ matrix.name }}
+    needs: plan
     runs-on: ubuntu-latest
-    container: archlinux:base
-    timeout-minutes: 35
+    container:
+      image: ${{ matrix.image }}
+      options: --init
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.platforms) }}
     defaults:
       run:
         shell: bash
+    env:
+      LURVIKO_CI_PLATFORM: ${{ matrix.platform }}
     steps:
-      - name: Bootstrap the container
-        run: pacman -Syu --noconfirm --needed git ca-certificates
+      - name: Bootstrap checkout
+        run: |
+          if [[ "$LURVIKO_CI_PLATFORM" == debian ]]; then
+            apt-get update
+            apt-get install -y --no-install-recommends git ca-certificates
+          else
+            pacman -Syu --noconfirm --needed git ca-certificates
+          fi
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install build and test dependencies
-        run: bash .github/scripts/install-arch-deps.sh
-      - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLURVIKO_EMBEDDED_TERMINAL=ON
-      - name: Build
-        run: cmake --build build --parallel 2
-      - name: Run headless regression tests
-        run: bash .github/scripts/run-headless-tests.sh
-      - name: Check installation and desktop integration
+      - name: Identify compiler and engine caches
+        id: keys
+        env:
+          RUNNER_CPU: ${{ runner.arch }}
+          ENGINE_HASH: ${{ hashFiles('cmake/LurvikoEmbeddedTerminal.cmake', 'packaging/scripts/fetch-zig.sh') }}
         run: |
-          cmake --install build --prefix /tmp/lurviko-install
-          test -x /tmp/lurviko-install/bin/lurviko
-          grep -q '^Exec=.' /tmp/lurviko-install/share/applications/lurviko.desktop
-          test -f /tmp/lurviko-install/share/icons/hicolor/512x512/apps/lurviko.png
-          test -f /tmp/lurviko-install/share/dbus-1/services/org.freedesktop.FileManager1.service
-          test -f /tmp/lurviko-install/share/Lurviko/subtitle-ai/worker.py
-          desktop-file-validate /tmp/lurviko-install/share/applications/lurviko.desktop
-          test ! -e /tmp/lurviko-install/bin/g-file
-          test ! -e /tmp/lurviko-install/share/applications/g-file.desktop
-          touch /tmp/lurviko-install/share/Lurviko/personal-data-test
-          cmake --build build --target uninstall
-          test ! -e /tmp/lurviko-install/bin/lurviko
-          test ! -e /tmp/lurviko-install/share/applications/lurviko.desktop
-          test ! -e /tmp/lurviko-install/share/Lurviko/subtitle-ai/worker.py
-          test -f /tmp/lurviko-install/share/Lurviko/personal-data-test
+          echo "compiler=lurviko-ci-v1-$RUNNER_CPU-$LURVIKO_CI_PLATFORM-" >> "$GITHUB_OUTPUT"
+          echo "ghostty=lurviko-ghostty-v1-$RUNNER_CPU-$LURVIKO_CI_PLATFORM-$ENGINE_HASH" >> "$GITHUB_OUTPUT"
+      - name: Install dependencies
+        run: bash .github/scripts/ci-container.sh dependencies
+      - uses: actions/cache/restore@v5
+        id: cache
+        with:
+          path: .ci-cache/ccache
+          key: ${{ steps.keys.outputs.compiler }}${{ github.sha }}
+          restore-keys: ${{ steps.keys.outputs.compiler }}
+      - uses: actions/cache/restore@v5
+        id: ghostty
+        with:
+          path: .ci-cache/ghostty
+          key: ${{ steps.keys.outputs.ghostty }}
+      - name: Prepare build user and cache
+        run: bash .github/scripts/ci-container.sh prepare
+      - name: Quick CI / configure and check dependencies
+        run: bash .github/scripts/ci-container.sh configure
+      - name: Quick CI / compile and link
+        run: bash .github/scripts/ci-container.sh build
+      - name: Quick CI / QML smoke
+        id: smoke
+        run: bash .github/scripts/ci-container.sh tests --suites smoke
+      - name: Stage the pinned Ghostty build for caching
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ghostty.outputs.cache-hit != 'true'
+        run: bash .github/scripts/ci-container.sh cache-ghostty
+      - uses: actions/cache/save@v5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ghostty.outputs.cache-hit != 'true'
+        with:
+          path: .ci-cache/ghostty
+          key: ${{ steps.keys.outputs.ghostty }}
+      - name: ${{ needs.plan.outputs.complete == 'true' && 'Full CI / all suites' || 'Integration CI / selected suites' }}
+        if: needs.plan.outputs.groups != ''
+        env:
+          SUITES: ${{ needs.plan.outputs.groups }}
+        run: bash .github/scripts/ci-container.sh tests --suites "$SUITES" --jobs 2
+      - name: Check installation and desktop integration
+        if: matrix.platform == 'arch'
+        run: bash .github/scripts/ci-container.sh install
+      - uses: actions/cache/save@v5
+        if: >-
+          ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+              steps.smoke.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' }}
+        with:
+          path: .ci-cache/ccache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
