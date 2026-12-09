@@ -42,7 +42,7 @@ jobs:
           echo "path=$PWD" >> "$GITHUB_OUTPUT"
       - name: Install build dependencies
         run: bash .github/scripts/install-arch-deps.sh
-      - uses: actions/cache/restore@v5
+      - uses: actions/cache/restore@v6
         with:
           path: .ci-cache/ghostty
           key: lurviko-ghostty-v1-${{ runner.arch }}-arch-${{ hashFiles('cmake/LurvikoEmbeddedTerminal.cmake', 'packaging/scripts/fetch-zig.sh') }}

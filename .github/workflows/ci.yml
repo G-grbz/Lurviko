@@ -94,13 +94,13 @@ jobs:
           echo "ghostty=lurviko-ghostty-v1-$RUNNER_CPU-$LURVIKO_CI_PLATFORM-$ENGINE_HASH" >> "$GITHUB_OUTPUT"
       - name: Install dependencies
         run: bash .github/scripts/ci-container.sh dependencies
-      - uses: actions/cache/restore@v5
+      - uses: actions/cache/restore@v6
         id: cache
         with:
           path: .ci-cache/ccache
           key: ${{ steps.keys.outputs.compiler }}${{ github.sha }}
           restore-keys: ${{ steps.keys.outputs.compiler }}
-      - uses: actions/cache/restore@v5
+      - uses: actions/cache/restore@v6
         id: ghostty
         with:
           path: .ci-cache/ghostty
@@ -117,7 +117,7 @@ jobs:
       - name: Stage the pinned Ghostty build for caching
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ghostty.outputs.cache-hit != 'true'
         run: bash .github/scripts/ci-container.sh cache-ghostty
-      - uses: actions/cache/save@v5
+      - uses: actions/cache/save@v6
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ghostty.outputs.cache-hit != 'true'
         with:
           path: .ci-cache/ghostty
@@ -130,7 +130,7 @@ jobs:
       - name: Check installation and desktop integration
         if: matrix.platform == 'arch'
         run: bash .github/scripts/ci-container.sh install
-      - uses: actions/cache/save@v5
+      - uses: actions/cache/save@v6
         if: >-
           ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
               steps.smoke.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' }}
