@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(Lurviko VERSION 1.7.2 LANGUAGES CXX)
+project(Lurviko VERSION 1.7.3 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 

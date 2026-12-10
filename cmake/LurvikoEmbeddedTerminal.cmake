@@ -26,6 +26,8 @@ set(LURVIKO_EMBEDDED_TERMINAL "AUTO" CACHE STRING
 set_property(CACHE LURVIKO_EMBEDDED_TERMINAL PROPERTY STRINGS AUTO ON OFF)
 
 set(LURVIKO_GHOSTTY_VT_VERSION "1.0.2")
+# App version from build.zig.zon at the pinned VT tag; update both together.
+set(LURVIKO_GHOSTTY_APP_VERSION "1.4.1-dev")
 set(LURVIKO_GHOSTTY_VT_SHA256 "c5c138c4a5673999b6678a4c7b48791c195ea86376cbb2221460a826eeaa16fc")
 set(LURVIKO_GHOSTTY_VT_DEPS_SHA256 "c56156dbea82fdf71f13bf0d704cdf4393b6a04208d7f9691e0d7f60c7f9ca4d")
 # libghostty-vt ${LURVIKO_GHOSTTY_VT_VERSION} declares minimum_zig_version 0.17.0.
@@ -102,7 +104,13 @@ set(ZIG_EXECUTABLE "${ZIG_EXECUTABLE}" CACHE FILEPATH "Zig compiler used for lib
 #   selected at run time by highway.
 # - Debug Lurviko builds still get an optimized engine: Zig Debug enables
 #   UBSan, whose runtime is not linked into a C++/Qt executable.
-set(_lurviko_zig_flags "-Dcpu=baseline")
+# The GitHub source archive has no .git directory. Zig can otherwise discover
+# Lurviko's enclosing Git checkout and mistake its tags for Ghostty releases.
+# Pin both independent versions so builds never inherit parent Git metadata.
+set(_lurviko_zig_flags
+    "-Dcpu=baseline"
+    "-Dversion-string=${LURVIKO_GHOSTTY_APP_VERSION}"
+    "-Dlib-version-string=${LURVIKO_GHOSTTY_VT_VERSION}")
 string(TOUPPER "${CMAKE_BUILD_TYPE}" _lurviko_bt)
 if(NOT _lurviko_bt MATCHES "^(RELEASE|MINSIZEREL|RELWITHDEBINFO)$")
     list(APPEND _lurviko_zig_flags "-Doptimize=ReleaseFast")
