@@ -385,6 +385,7 @@ qt_add_qml_module(lurviko
         qml/components/CloudCard.qml
         qml/components/DiskCard.qml
         qml/components/QuickAccessTile.qml
+        qml/components/RowRecycleGuard.qml
         qml/components/IconSizeControl.qml
         qml/components/CrispIcon.qml
         qml/components/DeferredThumbnail.qml

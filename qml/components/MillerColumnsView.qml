@@ -162,7 +162,8 @@ Item {
                         anchors { top: heading.bottom; topMargin: 6; bottom: parent.bottom; bottomMargin: 8; left: parent.left; leftMargin: 6; right: parent.right; rightMargin: 14 }
                         model: column.columnDirectory
                         clip: true
-                        reuseItems: true
+                        reuseItems: !rowGuard.rowsChanging
+                        RowRecycleGuard { id: rowGuard; view: entries }
                         cacheBuffer: 160
                         boundsBehavior: Flickable.StopAtBounds
                         onContentYChanged: {

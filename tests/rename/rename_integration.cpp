@@ -141,6 +141,77 @@ ApplicationWindow {
         pause(180); window->grabWindow();
         require(view->property("contentY").toDouble() - view->property("originY").toDouble() < 500, "rename back scrolls to its new position near the top");
     }
+    auto rowsShowTheirFiles = [&](bool gridMode) {
+        auto view = findItem(pane, gridMode ? "fileGridView" : "fileListView");
+        const int urlRole = directory->roleNames().key("itemUrl");
+        int seen = 0;
+        for (int row = 0; row < directory->rowCount(); ++row) {
+            QQuickItem *item = nullptr;
+            QMetaObject::invokeMethod(view, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, item), Q_ARG(int, row));
+            if (!item) continue;
+            ++seen;
+            if (item->property("itemUrl").toString() != directory->data(directory->index(row, 0), urlRole).toString()) return false;
+        }
+        return seen > 0;
+    };
+    // Copying and renaming the same file again and again brings the same name
+    // back. A recycled delegate of the row that had it before must not take the
+    // focus from the real editor, nor show its old name for another file.
+    for (bool gridMode : {true, false}) {
+        pane->setProperty("gridMode", gridMode); pause(160);
+        for (int round = 0; round < 4; ++round) {
+            select("ordinary.txt");
+            const QString copyUrl = QUrl::fromLocalFile(base + "/ordinary (1).txt").toString();
+            QMetaObject::invokeMethod(pane, "duplicateSelection");
+            require(until([&] { window->grabWindow(); return pane->property("selectedUrl").toString() == copyUrl; }), "duplicated file is selected");
+            key(Qt::Key_F2); pause(250);
+            auto editor = window->activeFocusItem();
+            require(pane->property("inlineRenameUrl").toString() == copyUrl && editor && editor->objectName().endsWith("RenameInput"),
+                    "inline editor stays open for a file name that was used before");
+            const QString target = QString("l-%1-%2.txt").arg(gridMode ? "grid" : "list").arg(round);
+            editor->setProperty("text", target); key(Qt::Key_Return);
+            require(until([&] { return QFile::exists(base + "/" + target) && !pane->property("pendingResultSelection").toBool(); }), "repeated copy is renamed");
+            pause(180); // the view still scrolls to the renamed file
+            require(findItem(pane, gridMode ? "fileGridView" : "fileListView")->property("reuseItems").toBool(), "delegate recycling resumes after the rows changed");
+        }
+    }
+    // Deleting the end of a name wider than the grid's editor keeps the rest in
+    // view; a name that fits stays centred.
+    pane->setProperty("gridMode", true); pause(160); select("file-000.txt"); key(Qt::Key_F2);
+    {
+        auto editor = window->activeFocusItem();
+        require(editor && editor->objectName() == "gridRenameInput", "grid editor opens for a long name");
+        editor->setProperty("text", "Mission Impossible II - Mission Impossible II (2000) 1080p DSNP WEBDL H265 DUAL EAC3 @TSRG_parts");
+        key(Qt::Key_End);
+        auto edge = [&](int position) { // measured from the end of the left padding
+            QRectF rectangle;
+            QMetaObject::invokeMethod(editor, "positionToRectangle", Q_RETURN_ARG(QRectF, rectangle), Q_ARG(int, position));
+            return rectangle.x();
+        };
+        const double inner = editor->width() - editor->property("leftPadding").toDouble()
+                             - editor->property("rightPadding").toDouble();
+        int overflowing = 0, fitting = 0;
+        while (editor->property("cursorPosition").toInt() > 1) {
+            QKeyEvent press(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier), release(QEvent::KeyRelease, Qt::Key_Backspace, Qt::NoModifier);
+            QApplication::sendEvent(window, &press); QApplication::sendEvent(window, &release); pause(5); window->grabWindow();
+            const double start = edge(0), end = edge(editor->property("cursorPosition").toInt());
+            require(end > 1 && end <= inner + 1, "text stays visible while a long name is deleted");
+            if (editor->property("contentWidth").toDouble() > inner) { ++overflowing; continue; }
+            ++fitting;
+            require(qAbs((start + end) / 2 - inner / 2) < 3, "a name that fits the editor is centred");
+        }
+        require(overflowing > 10 && fitting > 3, "long and short names were both checked");
+        key(Qt::Key_Escape);
+    }
+    // Switching the view detaches the model; recycled delegates must not keep
+    // the files they showed before.
+    for (bool gridMode : {true, false, true, false}) {
+        pane->setProperty("gridMode", gridMode); pause(160); window->grabWindow();
+        for (const char *name : {"abcdefg.xxx", "ordinary.txt", "abcdefg.xxx"}) {
+            select(name);
+            require(rowsShowTheirFiles(gridMode), "every row shows its own file after switching views");
+        }
+    }
     select("file-050.txt"); key(Qt::Key_F2);
     window->activeFocusItem()->setProperty("text", "zz-tab.txt"); key(Qt::Key_Tab);
     require(until([&] { return QFile::exists(base + "/zz-tab.txt")

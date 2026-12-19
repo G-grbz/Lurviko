@@ -14,6 +14,9 @@ Image {
     property var fileModified: null
     property var fileSize: 0
     property int videoSettleDelay: 2500
+    // Longer than the directory model's refresh interval, so a file that is
+    // still growing keeps restarting the wait.
+    property int imageSettleDelay: 600
     property string settledSource: ""
     property string trackedIdentity: ""
     property string trackedMetadata: ""
@@ -63,14 +66,18 @@ Image {
         const newFile = trackedIdentity !== fileIdentity
         const metadataChanged = !newFile && trackedMetadata !== "" && trackedMetadata !== metadata
         const modifiedMs = modifiedMilliseconds()
+        // A date far in the future (a wrong camera clock) is not a recent write;
+        // treating it as one hid the preview again on every scroll.
         const recentlyModified = modifiedMs > 0
-                                 && Date.now() - modifiedMs < videoSettleDelay * 2
+                                 && Math.abs(Date.now() - modifiedMs) < videoSettleDelay * 2
 
         trackedIdentity = fileIdentity
         trackedMetadata = metadata
         trackedCandidate = candidateSource
 
-        if (metadataChanged || (newFile && recentlyModified)) {
+        // Copying restores the original date as its last step: a replaced image
+        // with an older date is complete and needs no wait.
+        if ((metadataChanged && (isVideo || recentlyModified)) || (newFile && recentlyModified)) {
             // A file that is still being written (download, copy, mux) is
             // decoded once after it stops changing, not for every size update.
             // An old, unchanged file requests its cached cover immediately when
@@ -115,7 +122,7 @@ Image {
 
     Timer {
         id: settleTimer
-        interval: preview.videoSettleDelay
+        interval: preview.isVideo ? preview.videoSettleDelay : preview.imageSettleDelay
         repeat: false
         onTriggered: {
             if (preview.paused)

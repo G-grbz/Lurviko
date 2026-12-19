@@ -496,7 +496,9 @@ Item {
                                     visible: root.inlineRenameUrl === String(cell.modelData.itemUrl || "")
                                     selectByMouse: true
                                     HoverHandler { cursorShape: Qt.IBeamCursor }
-                                    horizontalAlignment: TextInput.AlignHCenter
+                                    // Centred text that overflows scrolls out of view while deleting.
+                                    horizontalAlignment: contentWidth > width - leftPadding - rightPadding
+                                                         ? TextInput.AlignLeft : TextInput.AlignHCenter
                                     basePixelSize: Math.max(12, Math.min(15, Math.round(12 * root.textScale)))
                                     leftPadding: 7
                                     rightPadding: 7

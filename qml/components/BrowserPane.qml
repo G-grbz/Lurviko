@@ -2394,7 +2394,11 @@ Rectangle {
         if (revealResult && primary >= 0) {
             const primaryUrl = matches[0]
             Qt.callLater(function() {
-                root.focusDirectoryView()
+                // Scrolling could recycle the row that is being renamed.
+                if (root.inlineRenameUrl.length)
+                    return
+                if (!root.keyboardInUse())
+                    root.focusDirectoryView()
                 root.focusResultIndex(directory.indexOfUrl(primaryUrl))
             })
         }
@@ -2488,6 +2492,15 @@ Rectangle {
                          : selectedName
         batchRenameStart.value = 1
         renameDialog.open()
+        // Not after the opening animation: that lost the first typed keys.
+        renameInput.forceActiveFocus()
+        // Keep the extension outside the selection, like Dolphin.
+        // Dotfiles such as .bashrc have no filename extension here.
+        const dot = renameDialog.batchMode || root.selectedIsDir ? -1 : renameInput.text.lastIndexOf(".")
+        if (dot > 0)
+            renameInput.select(0, dot)
+        else
+            renameInput.selectAll()
     }
 
     function beginInlineRename() {
@@ -2875,6 +2888,18 @@ Rectangle {
         newFileInput.selectAll()
     }
 
+    function toggleLocationFavorite() {
+        const location = directory.location
+        const turkish = lang.language === "tr"
+        if (favoritesModel.contains(location)) {
+            favoritesModel.removeFavorite(location)
+            root.requestToast(turkish ? "Favorilerden çıkarıldı." : "Removed from Favorites.")
+        } else {
+            favoritesModel.addFavorite(location)
+            root.requestToast(turkish ? "Favorilere eklendi." : "Added to Favorites.")
+        }
+    }
+
     function focusLocationField() {
         enterLocationEdit(true)
     }
@@ -3199,6 +3224,18 @@ Rectangle {
             index = directory.indexOfUrl(url)
         }
         selectIndex(index, modifiers === undefined ? Qt.NoModifier : modifiers)
+    }
+
+    // True while the user types in a field or has a dialog or menu open.
+    function keyboardInUse() {
+        if (inlineRenameUrl.length || locationField.activeFocus || searchInput.activeFocus)
+            return true
+        const overlay = root.Overlay.overlay
+        for (let item = root.Window.activeFocusItem; item; item = item.parent) {
+            if (item === overlay)
+                return true
+        }
+        return false
     }
 
     function focusDirectoryView() {
@@ -4408,6 +4445,29 @@ Rectangle {
         }
     }
 
+    // The handler above only covers this pane. The tab strip, command bar and
+    // sidebar lie outside it, so an open address field watches the whole window.
+    // On top, because the scrolling areas keep presses from items below them;
+    // the handler only observes, so the press still reaches its target.
+    Item {
+        parent: root.hostWindow ? root.hostWindow.contentItem : root
+        anchors.fill: parent
+        z: 100000
+        visible: root.locationEditMode && root.visible
+        PointHandler {
+            acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+            onActiveChanged: {
+                if (!active || !locationField.activeFocus || textEditContextMenu.visible)
+                    return
+                const p = locationBar.mapFromItem(parent, point.position.x, point.position.y)
+                const bottom = locationCompletionPopup.visible
+                    ? locationCompletionPopup.y + locationCompletionPopup.height : locationBar.height
+                if (p.x < 0 || p.x > locationBar.width || p.y < 0 || p.y > bottom)
+                    root.forceActiveFocus()
+            }
+        }
+    }
+
     // Ark does not expose dragged archive entries as regular URLs. It sends
     // a D-Bus service and object path, so keep a top-level receiver above the
     // file delegates. Resolve the folder under the pointer before asking Ark
@@ -4558,6 +4618,10 @@ Rectangle {
             Rectangle {
                 id: locationBar
                 objectName: "locationBar"
+                // Space taken by the buttons at the left end of the field.
+                readonly property real leadingWidth: locationFavoriteButton.visible
+                    ? locationFavoriteButton.x + locationFavoriteButton.width
+                    : locationRefreshDivider.x + locationRefreshDivider.width
                 Layout.fillWidth: true
                 Layout.minimumWidth: 120
                 Layout.preferredHeight: root.navigationControlHeight
@@ -4611,10 +4675,40 @@ Rectangle {
                     color: AppTheme.border
                 }
 
+                // Adds the open folder to Favorites, or takes it out again.
+                GToolButton {
+                    id: locationFavoriteButton
+                    objectName: "browserFavoriteButton"
+                    // contains() is a plain call; count makes it re-evaluate.
+                    readonly property bool favorite: root.favoritesModel.count > 0
+                                                     && root.favoritesModel.contains(directory.location)
+                    visible: directory.location.length > 0 && !root.isCategoryLocation && !root.isTrashLocation
+                    z: 3
+                    anchors.left: locationRefreshDivider.right
+                    anchors.leftMargin: 3
+                    anchors.verticalCenter: parent.verticalCenter
+                    implicitWidth: 28
+                    implicitHeight: Math.max(20, locationBar.height - 6)
+                    topPadding: 2; bottomPadding: 2
+                    readonly property color starColor: favorite ? AppTheme.accent : AppTheme.text
+                    icon.source: "image://bundledicon/favorite-symbolic.svg|" + encodeURIComponent(String(starColor))
+                    icon.color: starColor
+                    icon.width: 16; icon.height: 16
+                    Accessible.name: favorite ? lang.t("remove_favorite") : lang.t("add_favorite")
+                    onClicked: root.toggleLocationFavorite()
+                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                    background: Rectangle {
+                        radius: 7
+                        color: locationFavoriteButton.pressed ? AppTheme.surfacePressed
+                             : locationFavoriteButton.hovered ? AppTheme.surfaceHover : "transparent"
+                    }
+                    GToolTip { text: locationFavoriteButton.Accessible.name }
+                }
+
                 Flickable {
                     id: breadcrumbFlick
                     anchors.fill: parent
-                    anchors.leftMargin: locationRefreshDivider.x + locationRefreshDivider.width + 5
+                    anchors.leftMargin: locationBar.leadingWidth + (locationFavoriteButton.visible ? 0 : 5)
                     anchors.rightMargin: 7
                     visible: !root.locationEditMode
                     z: 1
@@ -4711,7 +4805,7 @@ Rectangle {
                     objectName: "browserLocationField"
                     persistentSelection: true
                     anchors.fill: parent
-                    anchors.leftMargin: locationRefreshDivider.x + locationRefreshDivider.width
+                    anchors.leftMargin: locationBar.leadingWidth
                     visible: root.locationEditMode
                     z: 2
                     text: directory.displayLocation
@@ -5035,9 +5129,12 @@ Rectangle {
 
         Popup {
             id: locationCompletionPopup
-            parent: root.navigationHost || root
-            x: locationBar.mapToItem(parent, 0, 0).x
-            y: locationBar.mapToItem(parent, 0, 0).y + locationBar.height + 4
+            objectName: "locationCompletionPopup"
+            // A mapToItem() binding is not re-evaluated when the toolbar layout
+            // moves the field, which left the list at the window's left edge.
+            parent: locationBar
+            x: 0
+            y: locationBar.height + 4
             width: locationBar.width
             height: Math.min(230, Math.max(0, locationCompletionList.contentHeight) + 8)
             visible: root.visible && root.navigationVisible && locationField.activeFocus
@@ -5370,7 +5467,8 @@ Rectangle {
                     // StackLayout keeps hidden pages alive. Only the active
                     // view may create file delegates or request previews.
                     model: root.visible && !root.isCategoryLocation && !root.columnsMode && root.gridMode ? directory : null
-                    reuseItems: true
+                    reuseItems: !gridRowGuard.rowsChanging
+                    RowRecycleGuard { id: gridRowGuard; view: grid }
                     cacheBuffer: Math.max(cellHeight, Math.min(height * 0.45, cellHeight * 2))
 
                     // The slider controls the icon itself, not a fixed card width.
@@ -5813,7 +5911,9 @@ Rectangle {
                                         hoverEnabled: true
                                         cursorShape: Qt.IBeamCursor
                                     }
-                                    horizontalAlignment: TextInput.AlignHCenter
+                                    // Centred text that overflows scrolls out of view while deleting.
+                                    horizontalAlignment: contentWidth > width - leftPadding - rightPadding
+                                                         ? TextInput.AlignLeft : TextInput.AlignHCenter
                                     basePixelSize: grid.itemNameFontPixels
                                     leftPadding: 7
                                     rightPadding: 7
@@ -6072,7 +6172,8 @@ Rectangle {
                     id: listView
                     objectName: "fileListView"
                     anchors.fill: parent
-                    reuseItems: true
+                    reuseItems: !listRowGuard.rowsChanging
+                    RowRecycleGuard { id: listRowGuard; view: listView }
                     cacheBuffer: Math.max(120, Math.min(height * 0.35, 320))
                     anchors.rightMargin: 14
                     clip: true
@@ -9924,21 +10025,6 @@ Rectangle {
         height: batchMode ? 410 : 250
         padding: 22
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-        onOpened: Qt.callLater(function() {
-            renameInput.forceActiveFocus()
-            if (!renameDialog.batchMode && !root.selectedIsDir) {
-                const name = renameInput.text
-                const dot = name.lastIndexOf(".")
-                // Keep the extension outside the selection, like Dolphin.
-                // Dotfiles such as .bashrc have no filename extension here.
-                if (dot > 0)
-                    renameInput.select(0, dot)
-                else
-                    renameInput.selectAll()
-            } else {
-                renameInput.selectAll()
-            }
-        })
         background: GModalSurface { }
         ColumnLayout {
             anchors.fill: parent

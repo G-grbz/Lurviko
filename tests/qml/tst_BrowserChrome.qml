@@ -546,6 +546,174 @@ Item {
                 menu.close()
                 wait(180)
             }
+            function test_path_suggestions_open_below_the_address_field() {
+                const pane = page.activePane
+                pane.focusLocationField()
+                const field = findChild(pane, "browserLocationField")
+                tryCompare(field, "activeFocus", true)
+                field.text = "/"
+                pane.updateLocationCompletions()
+                const popup = findChild(pane, "locationCompletionPopup")
+                verify(popup)
+                tryCompare(popup, "opened", true)
+                let bar = field
+                while (bar && bar.objectName !== "locationBar") bar = bar.parent
+                verify(bar)
+                const expected = bar.mapToItem(window.contentItem, 0, bar.height)
+                const actual = popup.contentItem.mapToItem(window.contentItem, -popup.leftPadding, -popup.topPadding)
+                fuzzyCompare(actual.x, expected.x, 1)
+                verify(actual.y >= expected.y && actual.y <= expected.y + 8)
+                fuzzyCompare(popup.width, bar.width, 1)
+                pane.leaveLocationEdit()
+            }
+            function test_click_outside_closes_the_address_field_data() {
+                return [{tag: "empty tab strip"}, {tag: "margin beside the tab strip"}, {tag: "active tab"},
+                        {tag: "command bar"}, {tag: "command button"}, {tag: "sidebar heading"}, {tag: "files"}]
+            }
+            function test_click_outside_closes_the_address_field(data) {
+                const pane = page.activePane
+                const tabs = findChild(page, "browserTabsBar")
+                pane.focusLocationField()
+                const field = findChild(pane, "browserLocationField")
+                tryCompare(field, "activeFocus", true)
+                tryCompare(findChild(pane, "locationCompletionPopup"), "opened", true)
+                // The open list covers part of the command bar and sidebar.
+                if (data.tag.startsWith("command") || data.tag.startsWith("sidebar"))
+                    pane.dismissLocationCompletion()
+                if (data.tag === "empty tab strip")
+                    mouseClick(tabs, tabs.width - 60, tabs.height / 2)
+                else if (data.tag === "margin beside the tab strip")
+                    mouseClick(tabs, tabs.width + 3, tabs.height / 2)
+                else if (data.tag === "active tab")
+                    mouseClick(findChild(page, "browserTabRow"), 60, tabs.height / 2)
+                else if (data.tag === "command bar") {
+                    const bar = findChild(page, "browserCommandBar")
+                    mouseClick(bar, bar.width * 0.6, bar.height / 2)
+                } else if (data.tag === "command button")
+                    mouseClick(findChild(page, "command_properties"))
+                else if (data.tag === "sidebar heading")
+                    mouseClick(findChild(sidebar, "sidebarNetworkHeading"))
+                else
+                    mouseClick(pane, pane.width / 2, pane.height - 90)
+                tryCompare(pane, "locationEditMode", false, 1000)
+                compare(field.activeFocus, false)
+            }
+            function test_the_closing_click_still_reaches_its_target() {
+                const pane = page.activePane
+                const count = page.tabs.length
+                pane.focusLocationField()
+                tryCompare(findChild(pane, "browserLocationField"), "activeFocus", true)
+                mouseClick(findChild(page, "browserNewTabButton"))
+                tryVerify(function() { return page.tabs.length === count + 1 })
+                tryCompare(page.activePane, "locationEditMode", false, 1000)
+                page.closeTab(page.tabs.length - 1)
+                tryVerify(function() { return page.tabs.length === count })
+            }
+            function test_clicking_a_suggestion_still_uses_it() {
+                const pane = page.activePane
+                pane.focusLocationField()
+                const field = findChild(pane, "browserLocationField")
+                tryCompare(field, "activeFocus", true)
+                field.text = "/"
+                pane.updateLocationCompletions()
+                const popup = findChild(pane, "locationCompletionPopup")
+                tryCompare(popup, "opened", true)
+                const before = pane.directory.location
+                mouseClick(popup.contentItem, popup.width / 2, 15)
+                tryVerify(function() { return field.text !== "/" || pane.directory.location !== before }, 1000)
+            }
+            function test_click_in_the_address_field_keeps_it_open() {
+                const pane = page.activePane
+                pane.focusLocationField()
+                const field = findChild(pane, "browserLocationField")
+                tryCompare(field, "activeFocus", true)
+                // The top edge is the part closest to the tab strip.
+                mouseClick(field, field.width / 2, 2)
+                wait(50)
+                compare(pane.locationEditMode, true)
+                compare(field.activeFocus, true)
+            }
+            function test_star_toggles_the_open_folder_in_favorites() {
+                const pane = page.activePane
+                const star = findChild(pane, "browserFavoriteButton")
+                const refresh = findChild(pane, "browserRefreshButton")
+                verify(star && star.visible)
+                const location = pane.directory.location
+                verify(!favorites.contains(location))
+                verify(star.mapToItem(pane, 0, 0).x >= refresh.mapToItem(pane, refresh.width, 0).x)
+                const plain = String(star.icon.source)
+                verify(plain.indexOf("favorite-symbolic.svg") >= 0)
+
+                mouseClick(star)
+                verify(favorites.contains(location))
+                compare(favorites.count, 1)
+                compare(star.favorite, true)
+                verify(String(star.icon.source) !== plain)
+                verify(!pane.locationEditMode, "the click must not open the address field")
+
+                mouseClick(star)
+                verify(!favorites.contains(location))
+                compare(star.favorite, false)
+            }
+            function test_star_follows_changes_made_elsewhere() {
+                const pane = page.activePane
+                const star = findChild(pane, "browserFavoriteButton")
+                favorites.addFavorite(pane.directory.location)
+                compare(star.favorite, true)
+                favorites.removeFavorite(pane.directory.location)
+                compare(star.favorite, false)
+            }
+            // A copy or rename that finishes selects its result.
+            function finishResult(pane, name) {
+                pane.armResultSelectionForNames([name], pane.directory.location)
+                pane.pendingResultAwaitRefresh = true
+                pane.finalizePendingResultSelection()
+                compare(pane.pendingResultSelection, false)
+                wait(50)
+            }
+            function test_finished_operation_leaves_the_keyboard_in_an_open_dialog() {
+                const pane = page.activePane
+                tryVerify(function() { return !pane.directory.loading && pane.directory.count > 1 })
+                pane.forceActiveFocus()
+                pane.showNewFileDialog()
+                const input = window.activeFocusItem
+                verify(input && input.text === "New File.txt")
+                finishResult(pane, pane.directory.itemAt(0).name)
+                const kept = window.activeFocusItem === input
+                keyClick(Qt.Key_Escape)
+                tryVerify(function() { return !pane.keyboardInUse || !pane.keyboardInUse() })
+                verify(kept)
+                pane.forceActiveFocus()
+                finishResult(pane, pane.directory.itemAt(1).name)
+                compare(window.activeFocusItem, pane)
+                pane.clearSelection()
+            }
+            function test_finished_operation_does_not_end_an_inline_rename() {
+                const pane = page.activePane
+                tryVerify(function() { return !pane.directory.loading && pane.directory.count > 1 })
+                pane.selectIndex(0, Qt.NoModifier)
+                pane.beginInlineRename()
+                tryVerify(function() { return pane.inlineRenameEditor && pane.inlineRenameEditor.activeFocus })
+                const url = pane.inlineRenameUrl
+                finishResult(pane, pane.directory.itemAt(1).name)
+                const kept = pane.inlineRenameUrl === url && pane.inlineRenameEditor && pane.inlineRenameEditor.activeFocus
+                pane.cancelInlineRename()
+                pane.clearSelection()
+                verify(kept)
+            }
+            function test_batch_rename_dialog_takes_typing_at_once() {
+                const pane = page.activePane
+                tryVerify(function() { return !pane.directory.loading && pane.directory.count > 1 })
+                pane.setSelectedUrls([pane.directory.itemAt(0).itemUrl, pane.directory.itemAt(1).itemUrl], 0, 0)
+                pane.renameSelection()
+                const input = window.activeFocusItem
+                const ready = input && input.text === "New name ###" && input.selectedText === input.text
+                keyClick(Qt.Key_Escape)
+                const dialog = findChild(pane, "renameDialog")
+                if (dialog) { dialog.close(); tryCompare(dialog, "visible", false) }
+                pane.clearSelection()
+                verify(ready)
+            }
             function test_context_menu_preserves_selected_text_data() {
                 return [{tag: "address", address: true}, {tag: "search", address: false}]
             }
