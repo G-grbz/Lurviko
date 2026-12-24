@@ -62,6 +62,15 @@ with isolated_directory() as temporary:
     if not any(stream.get("disposition", {}).get("attached_pic") == 1
                for stream in covered_streams.get("streams", [])):
         raise SystemExit("MP3 regression fixture must contain attached artwork")
+    # Long enough to change presentation several times during one playback.
+    video_folder = root / "video-browsing-fixture"
+    video_folder.mkdir()
+    for name, colour in (("first.mp4", "blue"), ("second.mp4", "red")):
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", f"color=c={colour}:s=320x180:r=10:d=150",
+                        "-f", "lavfi", "-i", "sine=frequency=330:duration=150",
+                        "-c:v", "mpeg4", "-g", "10", "-c:a", "aac", "-shortest",
+                        str(video_folder / name)], check=True)
     rename_folder = root / "rename-fixture"
     rename_folder.mkdir()
     rename_fixture = rename_folder / "rename-after-preview.txt"
@@ -297,6 +306,8 @@ public slots:
             QUrl::fromLocalFile(qEnvironmentVariable("LURVIKO_QML_ARTWORK_FIXTURE")));
         engine->rootContext()->setContextProperty("gitManagementFixtureUrl",
             QUrl::fromLocalFile(qEnvironmentVariable("LURVIKO_QML_GIT_FIXTURE")));
+        engine->rootContext()->setContextProperty("videoBrowsingFixtureUrl",
+            QUrl::fromLocalFile(qEnvironmentVariable("LURVIKO_QML_VIDEO_FIXTURE")));
         engine->rootContext()->setContextProperty("bundledIconNames",
             qEnvironmentVariable("LURVIKO_QML_BUNDLED_ICONS").split(';', Qt::SkipEmptyParts));
         engine->rootContext()->setContextProperty("musicHoverFixtureUrl",
@@ -362,6 +373,7 @@ int main(int argc, char **argv) {
         LURVIKO_QML_RENAME_FIXTURE=str(rename_fixture),
         LURVIKO_QML_ARTWORK_FIXTURE=str(artwork_folder),
         LURVIKO_QML_GIT_FIXTURE=str(git_folder),
+        LURVIKO_QML_VIDEO_FIXTURE=str(video_folder),
         XDG_CONFIG_HOME=str(root / "config"), XDG_DATA_HOME=str(root / "data"),
         XDG_CACHE_HOME=str(root / "cache"),
         XDG_RUNTIME_DIR=os.environ.get("XDG_RUNTIME_DIR") or str(runtime),
@@ -390,7 +402,7 @@ int main(int argc, char **argv) {
     # it private to the isolated test settings rather than using the host bus.
     # The full suite shares the runner with an independent integration
     # harness in CI. Individual QML assertions retain their own deadlines.
-    timeout = 300 if test_input.is_dir() else 240
+    timeout = 360 if test_input.is_dir() else 240
     result = session_cleanup.run(["dbus-run-session", "--", str(root / "qml-tests"), "-input", str(test_input),
                             "-o", f"{report},txt"], env=environment, timeout=timeout)
     output = report.read_text() if report.exists() else "No test report was produced."
@@ -403,6 +415,7 @@ int main(int argc, char **argv) {
     expected_audio_warnings = () if environment.get("LURVIKO_QML_AUDIO_DEVICE") == "1" else (
         'qt.multimedia.pipewire.registry: Failed to connect to pipewire instance "Host is down"',
         "PulseAudioService: pa_context_connect() failed",
+        "No audio device detected",
     )
     for line in output.splitlines():
         if line.startswith("QWARN") and not any(expected in line for expected in (
@@ -413,6 +426,8 @@ int main(int argc, char **argv) {
                 # Existing Popup Window attachment warning on current Qt;
                 # these tests exercise image/gallery layout, not video windows.
                 "QML VideoViewer: Window.window only supports types derived from Item",
+                # The offscreen platform has no window stacking.
+                "This plugin does not support raise()",
                 *expected_audio_warnings)):
             unexpected_warnings.append(line)
         if line.startswith(("PASS", "FAIL", "Totals")) or (result.returncode and line.startswith("   ")):

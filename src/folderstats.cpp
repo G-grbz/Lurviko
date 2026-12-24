@@ -13,6 +13,11 @@ FolderStats::FolderStats(QObject* parent)
                 if (!m_path.isEmpty() && changed == m_path)
                     reload();
             });
+    connect(DirectorySizeIndex::instance(), &DirectorySizeIndex::enabledChanged, this, [this](bool enabled) {
+        if (enabled && !m_path.isEmpty())
+            DirectorySizeIndex::instance()->request(m_path);
+        reload();
+    });
 }
 
 void FolderStats::setPath(const QString& value)

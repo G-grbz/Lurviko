@@ -307,7 +307,12 @@ Item {
                             columns: 2
                             columnSpacing: 18
                             rowSpacing: 10
-                            GText { text: lang.language === "tr" ? "Boyut" : "Size"; baseColor: AppTheme.textMuted; basePixelSize: 11 }
+                            GText {
+                                // A folder shows what it occupies; one file shows its length.
+                                text: diskFileProperties.directory ? (lang.language === "tr" ? "Diskteki boyut" : "Size on disk")
+                                                   : (lang.language === "tr" ? "Boyut" : "Size")
+                                baseColor: AppTheme.textMuted; basePixelSize: 11
+                            }
                             RowLayout {
                                 GBusyIndicator { visible: diskFileProperties.calculating; running: visible; Layout.preferredWidth: 16; Layout.preferredHeight: 16 }
                                 GText { text: diskFileProperties.calculating ? "…" : diskFileProperties.formatBytes(diskFileProperties.totalSize); baseColor: AppTheme.text; basePixelSize: 11 }

@@ -7,6 +7,7 @@
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusVirtualObject>
+#include <QSet>
 #include <QSettings>
 #include <QTimer>
 #include <KJob>
@@ -14,6 +15,7 @@
 #include <KIO/Global>
 #include <cstdio>
 #include <functional>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "fileoperations.h"
 #include "clipboardhistory.h"
@@ -25,6 +27,32 @@ static void require(bool ok, const char *message) { if (!ok) { std::fprintf(stde
 static void pause(int ms) { QEventLoop loop; QTimer::singleShot(ms,&loop,&QEventLoop::quit); loop.exec(); }
 static bool until(const std::function<bool()> &check, int timeout=15000) {
     QElapsedTimer timer; timer.start(); while (!check() && timer.elapsed()<timeout) pause(10); return check();
+}
+// What `du -sB1 path` reports: the allocated blocks of the entry and of
+// everything below it, directories included, a file with several names once.
+static qint64 usage(const QString &path, QSet<QPair<quint64, quint64>> &seen) {
+    struct stat st {};
+    if (::lstat(QFile::encodeName(path).constData(), &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) {
+        if (st.st_nlink > 1) {
+            const QPair<quint64, quint64> file(st.st_dev, st.st_ino);
+            if (seen.contains(file)) return 0;
+            seen.insert(file);
+        }
+        return qint64(st.st_blocks) * 512;
+    }
+    qint64 total = qint64(st.st_blocks) * 512;
+    for (const auto &name : QDir(path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
+        total += usage(path + "/" + name, seen);
+    return total;
+}
+static qint64 usage(const QString &path) { QSet<QPair<quint64, quint64>> seen; return usage(path, seen); }
+// The bytes the files below a directory hold, whatever they occupy.
+static qint64 contents(const QString &path) {
+    qint64 total = 0;
+    for (const auto &entry : QDir(path).entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
+        total += entry.isSymLink() ? 0 : entry.isDir() ? contents(entry.absoluteFilePath()) : entry.size();
+    return total;
 }
 static void write(const QString &path, const QByteArray &data) { QFile file(path); require(file.open(QIODevice::WriteOnly),"fixture opens"); require(file.write(data)==data.size(),"fixture writes"); }
 static QByteArray read(const QString &path) { QFile file(path); require(file.open(QIODevice::ReadOnly),"result opens"); return file.readAll(); }
@@ -145,12 +173,16 @@ int main(int argc,char **argv) {
     sizes->setWatchedDirectories(&destinationReader,{destination});
     sizes->setWatchedDirectories(&movedReader,{root+"/moved"});
     require(until([&]{return sizes->activeWatchCount()==3;}),"three visible roots share the central watcher");
-    const auto exactSize = [&](const QString &path, qint64 expected) {
+    // "data" is what the files should hold after the operation; the index
+    // reports what the folder then occupies on disk, as `du` would.
+    const auto exactSize = [&](const QString &path, qint64 data) {
+        require(until([&] { return contents(path) == data; }), "operation left the expected file contents");
         const bool matched = until([&] {
             const auto snapshot = sizes->snapshot(path);
             return !sizes->busy() && snapshot.complete && !snapshot.calculating
-                && snapshot.totals.bytes == expected;
+                && snapshot.totals.bytes == usage(path);
         });
+        const qint64 expected = usage(path);
         if (!matched) { const auto s=sizes->snapshot(path); std::fprintf(stderr,"SIZE: %s expected=%lld actual=%lld state=%s complete=%d calc=%d busy=%d error=%s\n",qPrintable(path),(long long)expected,(long long)s.totals.bytes,qPrintable(s.state),s.complete,s.calculating,sizes->busy(),qPrintable(s.error)); }
         require(matched, "shared size index matches actual KIO results");
     };

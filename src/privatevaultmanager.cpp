@@ -278,7 +278,7 @@ void PrivateVaultManager::flushSizeHints()
     // originals) and an export target. Invalidating every cached size made each
     // unlock or import trigger a verification walk of whole trees, e.g. Home.
     auto* sizes = DirectorySizeIndex::existing();
-    if (!sizes) {
+    if (!sizes || !sizes->enabled()) {
         m_sizeHintPaths.clear();
         return;
     }

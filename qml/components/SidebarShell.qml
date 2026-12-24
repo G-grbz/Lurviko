@@ -11,6 +11,7 @@ Item {
     required property var favoritesModel
     required property var storageModel
     property var musicPlayer: null
+    property var videoPlayer: null
     property string currentLocation: ""
     // Window y the icon-only rail centres its Discover button on (the Home
     // clock); -1 keeps it at the top of the rail.
@@ -434,6 +435,7 @@ Item {
         favoritesModel: shell.favoritesModel
         storageModel: shell.storageModel
         musicPlayer: shell.musicPlayer
+        videoPlayer: shell.videoPlayer
         currentLocation: shell.currentLocation
         onHomeRequested: { shell.closeSection(); shell.homeRequested() }
         onLocationRequested: function(location) { shell.closeSection(); shell.locationRequested(location) }

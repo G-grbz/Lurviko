@@ -572,6 +572,14 @@ Item {
         return -1
     }
 
+    // Artwork this page already resolved; the video player asks for it.
+    function viewerMetadataFor(item) {
+        if (!item) return null
+        const path = String(item.path || "")
+        return root.localArtworkByPath[path]
+                || tmdbManager.cachedLookup(path, String(tmdbManager.preferredLanguage || "tr"))
+    }
+
     function activate(item) {
         if (!item)
             return
@@ -581,6 +589,8 @@ Item {
             return
         if (imageMode)
             viewer.openAt(idx)
+        else if (videoMode && root.hostWindow && typeof root.hostWindow.openVideo === "function")
+            root.hostWindow.openVideo(root.orderedVideoFiles, idx, root)
         else if (videoMode)
             videoViewer.openAt(idx)
         else
@@ -1801,12 +1811,7 @@ Item {
         lang: root.lang
         hostWindow: root.hostWindow
         metadataManager: tmdbManager
-        metadataForItem: function(item) {
-            if (!item) return null
-            const path = String(item.path || "")
-            return root.localArtworkByPath[path]
-                    || tmdbManager.cachedLookup(path, String(tmdbManager.preferredLanguage || "tr"))
-        }
+        metadataForItem: function(item) { return root.viewerMetadataFor(item) }
         onBrowseRequested: function(location) { root.browseRequested(location) }
     }
 }

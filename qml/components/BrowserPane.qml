@@ -425,7 +425,9 @@ Rectangle {
     // Removable drives (udisks mounts below /run/media) are not sized in the
     // footer: opening a USB folder must not walk the whole drive in the
     // background. Properties still sizes exactly what the user selected.
-    readonly property bool currentLocationHasFooterSize: currentLocationHasLocalSize
+    // Without this setting nothing here asks for a size and the status bar
+    // shows none; Properties measures the chosen folder on its own.
+    readonly property bool currentLocationHasFooterSize: FolderSizes.enabled && currentLocationHasLocalSize
             && !(normalizedLocalPath(directory.location) + "/").startsWith("/run/media/")
     readonly property bool selectedCanCreateLink: selectedCount === 1
                                                  && selectedUrl.startsWith("file://")
@@ -455,7 +457,7 @@ Rectangle {
                                                 && inlineRenameUrl.length === 0
                                                 && (!root.hostWindow
                                                     || !root.hostWindow.activeVideoViewer
-                                                    || !root.hostWindow.activeVideoViewer.visible)
+                                                    || !root.hostWindow.activeVideoViewer.capturesKeyboard)
 
     focus: true
     color: unifiedSurface ? "transparent" : AppTheme.viewBackground
@@ -3586,6 +3588,10 @@ Rectangle {
             root.musicPlayer.openUrl(url, String(name || ""), files[index].thumbnailSource, files)
             return true
         }
+        // The main window's player goes on while folders change. Windows without
+        // one (file dialogs) use the pane's own viewer.
+        if (kind === "video" && root.hostWindow && typeof root.hostWindow.openVideo === "function")
+            return root.hostWindow.openVideo(files, index, null)
         const loader = kind === "image" ? internalPhotoLoader : internalVideoLoader
         loader.active = true
         if (!loader.item)
@@ -4259,6 +4265,13 @@ Rectangle {
             root.scheduleDirectorySize()
         }
         function onVisibleChanged() { root.scheduleDirectorySize() }
+    }
+    Connections {
+        target: FolderSizes
+        function onEnabledChanged() {
+            directoryProperties.cancelInspection()
+            root.scheduleDirectorySize(true)
+        }
     }
     Connections {
         target: directory
@@ -7505,13 +7518,13 @@ Rectangle {
                                     ? (lang.language === "tr" ? "Boyut hesaplanamadı. Konuma erişimi kontrol edip yeniden deneyin."
                                                              : "The size could not be calculated. Check access to this location and try again.")
                                     : parent.cached
-                                    ? (lang.language === "tr" ? "Önbellekteki toplam boyut. Algılanan değişiklikler işlenir; tam doğrulama için Yenile'yi kullanın. Bağlı ve sanal dosya sistemleri ayrı tutulur."
-                                                             : "Cached total size. Detected changes are applied; use Refresh for full verification. Mounted and virtual filesystems are accounted for separately.")
+                                    ? (lang.language === "tr" ? "Diskte kapladığı alan (son denetimdeki değer); alt klasörler ve gizli dosyalar dahil. Başka programların alt klasörlerde yaptığı değişiklikler klasör yeniden açıldığında işlenir; hemen denetlemek için Yenile'yi kullanın. Bağlı hacimler ve sanal dosya sistemleri ayrı tutulur."
+                                                             : "Space used on disk (as of the last check), including subfolders and hidden files. Changes other programs make in subfolders are applied when the folder is opened again; use Refresh to check now. Mounted volumes and virtual filesystems are kept separate.")
                                     : parent.partial
-                                    ? (lang.language === "tr" ? "Hesaplanıyor. Şu ana kadar bulunan boyut gösteriliyor; tarama bitince toplam boyut görünecek."
-                                                             : "Calculating. Showing the size found so far; the final total appears when the scan finishes.")
-                                    : (lang.language === "tr" ? "Alt klasörler ve gizli dosyalar dahil toplam boyut; bağlantılar, bağlı hacimler ve sanal dosya sistemleri ayrı tutulur."
-                                                             : "Total size including subfolders and hidden files; symbolic links, mounted volumes and virtual filesystems are kept separate.")
+                                    ? (lang.language === "tr" ? "Hesaplanıyor. Şu ana kadar bulunan alan gösteriliyor; tarama bitince diskte kapladığı toplam alan görünecek."
+                                                             : "Calculating. Showing the space found so far; the total space used on disk appears when the scan finishes.")
+                                    : (lang.language === "tr" ? "Diskte kapladığı alan; alt klasörler ve gizli dosyalar dahil. Birden çok adı olan dosya (sabit bağlantı) bir kez sayılır. Bağlantıların hedefleri, bağlı hacimler ve sanal dosya sistemleri ayrı tutulur."
+                                                             : "Space used on disk, including subfolders and hidden files. A file with several names (hard links) is counted once. Link targets, mounted volumes and virtual filesystems are kept separate.")
                         }
                     }
                 }
@@ -9082,6 +9095,8 @@ Rectangle {
         readonly property bool multiple: selectionUrls.length > 1
         readonly property bool localSelection: fileProperties.allLocal
         readonly property bool hasFolders: multiple ? fileProperties.selectedFolders > 0 : root.selectedIsDir
+        // A direct measurement is under way: show what it has found so far.
+        readonly property bool measured: !FolderSizes.enabled && fileProperties.fileCount + fileProperties.folderCount > 0
         readonly property string keepExisting: lang.language === "tr" ? "Mevcut değerleri koru" : "Keep existing values"
         property int permissionMask: 0
         property bool modeEdited: false
@@ -9426,7 +9441,13 @@ Rectangle {
                                    ? (fileProperties.commonLocation || (lang.language === "tr" ? "Farklı konumlar" : "Multiple locations"))
                                    : root.selectedLocalPath.length ? root.selectedLocalPath : root.selectedUrl; baseColor: AppTheme.text; basePixelSize: 11; Layout.fillWidth: true; elide: Text.ElideMiddle }
 
-                            GText { text: lang.t("size"); baseColor: AppTheme.textMuted; basePixelSize: 11 }
+                            GText {
+                                objectName: "propertiesSizeTitle"
+                                // One file shows its length; a folder or a selection shows what it occupies.
+                                text: propertiesDialog.localSelection && (propertiesDialog.multiple || root.selectedIsDir)
+                                      ? (lang.language === "tr" ? "Diskteki boyut" : "Size on disk") : lang.t("size")
+                                baseColor: AppTheme.textMuted; basePixelSize: 11
+                            }
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 7
@@ -9438,7 +9459,9 @@ Rectangle {
                                              && !fileProperties.statsAvailable
                                              ? (lang.language === "tr" ? "Kullanılamıyor" : "Unavailable")
                                              : fileProperties.calculating && !fileProperties.statsAvailable
-                                             ? (lang.language === "tr" ? "Hesaplanıyor…" : "Calculating…")
+                                             ? (propertiesDialog.measured
+                                                ? "≥ " + fileProperties.formatBytes(fileProperties.totalSize)
+                                                : lang.language === "tr" ? "Hesaplanıyor…" : "Calculating…")
                                              : ((fileProperties.calculating || fileProperties.statsState === "cached" || fileProperties.statsState === "unavailable") ? "≈ " : "")
                                                 + fileProperties.formatBytes(fileProperties.totalSize))
                                           : propertiesDialog.multiple ? (lang.language === "tr" ? "Kullanılamıyor" : "Unavailable") : directory.formatBytes(root.selectedSize)
@@ -9451,7 +9474,7 @@ Rectangle {
                                 visible: propertiesDialog.localSelection && (propertiesDialog.multiple || propertiesDialog.hasFolders)
                                 // Retain completed counters while the index validates metadata.
                                 // A busy bit must not hide already available counts.
-                                text: fileProperties.calculating && !fileProperties.statsAvailable ? "…" : (fileProperties.fileCount + (lang.language === "tr" ? " dosya · " : " files · ") + fileProperties.folderCount + (lang.language === "tr" ? " klasör" : " folders"))
+                                text: fileProperties.calculating && !fileProperties.statsAvailable && !propertiesDialog.measured ? "…" : (fileProperties.fileCount + (lang.language === "tr" ? " dosya · " : " files · ") + fileProperties.folderCount + (lang.language === "tr" ? " klasör" : " folders"))
                                 baseColor: AppTheme.text; basePixelSize: 11
                             }
 

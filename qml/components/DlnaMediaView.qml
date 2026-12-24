@@ -568,7 +568,11 @@ Item {
         dismissHover()
         root.viewerFiles = root.buildPlayableEntries()
         const index = viewerIndexFor(item)
-        if (index >= 0)
+        if (index < 0)
+            return
+        if (root.hostWindow && typeof root.hostWindow.openVideo === "function")
+            root.hostWindow.openVideo(root.viewerFiles, index, root)
+        else
             videoViewer.openAt(index)
     }
 

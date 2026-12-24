@@ -12,6 +12,8 @@ Rectangle {
     required property var favoritesModel
     required property var storageModel
     property var musicPlayer: null
+    // Video that plays while the user browses; null when none is open.
+    property var videoPlayer: null
     // Empty filter is the existing full sidebar. The shell reuses this same
     // instance in its hover popup; models and file actions are not duplicated.
     property string sectionFilter: ""
@@ -31,7 +33,7 @@ Rectangle {
     property int miniMusicRecoveredClicks: 0
     property int activeItemInteractions: 0
     readonly property bool interactionActive: activeItemInteractions > 0 || favoriteDrop.containsDrag
-        || miniMusicPopup.visible || favoriteEditPopup.visible || sidebarFolderPropertiesPopup.visible
+        || miniMusicPopup.visible || miniVideoControl.card.visible || favoriteEditPopup.visible || sidebarFolderPropertiesPopup.visible
     readonly property real drawerContentHeight: navigationSections.implicitHeight
         + (controlsHost ? 28 : footerControls.implicitHeight + 57)
     function openWatermarkEditor() { watermarkDialog.open() }
@@ -937,6 +939,8 @@ Rectangle {
                 id: languageSwitch
                 objectName: "sidebarLanguageSwitch"
                 readonly property bool stacked: !!sidebar.controlsHost
+                // The panel has no room for music and video next to it.
+                visible: stacked || !miniMusicButton.visible || !miniVideoControl.visible
                 readonly property bool turkish: lang.language === "tr"
                 Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
                 Layout.preferredWidth: stacked ? 32 : 64
@@ -1011,6 +1015,15 @@ Rectangle {
                         color: AppTheme.accent
                     }
                 }
+            }
+            MiniVideoControl {
+                id: miniVideoControl
+                objectName: "sidebarMiniVideoButton"
+                lang: sidebar.lang
+                player: sidebar.videoPlayer
+                panel: sidebar.controlsHost || sidebar
+                rail: !!sidebar.controlsHost
+                Layout.alignment: Qt.AlignHCenter | Qt.AlignVCenter
             }
             Item { visible: !sidebar.controlsHost; Layout.fillWidth: true }
             GButton {
@@ -1768,7 +1781,12 @@ Rectangle {
                 columns: 2
                 columnSpacing: 16
                 rowSpacing: 11
-                GText { text: lang.language === "tr" ? "Boyut" : "Size"; baseColor: AppTheme.textMuted; basePixelSize: 11 }
+                GText {
+                    // A folder shows what it occupies; one file shows its length.
+                    text: sidebarFileProperties.directory ? (lang.language === "tr" ? "Diskteki boyut" : "Size on disk")
+                                       : (lang.language === "tr" ? "Boyut" : "Size")
+                    baseColor: AppTheme.textMuted; basePixelSize: 11
+                }
                 RowLayout {
                     GBusyIndicator { visible: sidebarFileProperties.calculating; running: visible; Layout.preferredWidth: 16; Layout.preferredHeight: 16 }
                     GText {

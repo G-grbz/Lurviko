@@ -1,6 +1,9 @@
 #include "filepropertiesmanager.h"
 #include "directorysizeworker.h"
 #include "directorysizeindex.h"
+#include "directorysizestore_p.h"
+#include "diskusagescan.h"
+#include "filemetadata_p.h"
 
 #include <QDir>
 #include <QCoreApplication>
@@ -195,7 +198,9 @@ bool FilePropertiesManager::reuseStatsOrWait(const QStringList &paths, bool sele
                 folders += source->m_folderCount + (selection ? 1 : 0);
             } else {
                 const auto child = source->m_childStats.value(path).toMap();
-                if (!source->m_childStats.contains(path)) {
+                // A folder holding several names of one file occupies less than
+                // its per-name subtotal; the index works that out on request.
+                if (!source->m_childStats.contains(path) || child.value("shared").toBool()) {
                     allKnown = false;
                     break;
                 }
@@ -264,6 +269,7 @@ void FilePropertiesManager::verifyCachedStats(const QString &urlOrPath)
 
 FilePropertiesManager *FilePropertiesManager::cachedStats(const QString &path, bool lookupOnly)
 {
+    if (!DirectorySizeIndex::instance()->enabled()) return nullptr;
     auto *cache = sizeCache();
     if (lookupOnly && !cache->entries.contains(path)) return nullptr;
     if (!cache->entries.contains(path) && cache->entries.size() >= 32) {
@@ -351,6 +357,57 @@ void FilePropertiesManager::attachCachedSource(FilePropertiesManager *source, in
     update();
 }
 
+// Folder sizes are not tracked: measure exactly what was asked for, now, as
+// fast as the disk allows, and keep nothing afterwards. Closing Properties or
+// choosing something else cancels it.
+void FilePropertiesManager::measureOnDisk(const QStringList &paths, int generation)
+{
+    // Never destroyed: a scan stuck on an unreachable network share must not
+    // hold up the exit of the application.
+    static auto *pool = [] {
+        auto *p = new QThreadPool;
+        p->setMaxThreadCount(8);
+        p->setExpiryTimeout(1500);
+        return p;
+    }();
+    const auto cancelled = m_statsCancelled;
+    const auto progress = std::make_shared<DirectorySizeProgress>();
+    const bool selection = paths.size() > 1;
+    m_totalSize = m_fileCount = m_folderCount = 0;
+    setCalculating(true);
+    auto *watcher = new QFutureWatcher<DiskUsage>(this);
+    auto *progressTimer = new QTimer(watcher);
+    m_statsProgressTimer = progressTimer;
+    progressTimer->setInterval(150);
+    connect(progressTimer, &QTimer::timeout, this, [this, progress, generation] {
+        if (generation != m_generation) return;
+        const auto bytes = progress->bytes.load(std::memory_order_relaxed);
+        const auto files = progress->files.load(std::memory_order_relaxed);
+        const auto folders = progress->folders.load(std::memory_order_relaxed);
+        if (bytes == m_totalSize && files == m_fileCount && folders == m_folderCount) return;
+        m_totalSize = bytes; m_fileCount = files; m_folderCount = folders;
+        emit propertiesChanged();
+    });
+    progressTimer->start();
+    connect(watcher, &QFutureWatcher<DiskUsage>::finished, this, [this, watcher, progressTimer, selection, generation] {
+        progressTimer->stop();
+        const DiskUsage usage = watcher->result();
+        watcher->deleteLater();
+        if (generation != m_generation) return;
+        m_totalSize = usage.bytes;
+        m_fileCount = usage.files;
+        m_folderCount = usage.folders + (selection ? usage.rootFolders : 0);
+        m_statsState = usage.state;
+        m_statsReady = usage.complete;
+        m_statsAvailable = usage.complete || usage.state == QStringLiteral("cached");
+        setCalculating(false);
+        emit propertiesChanged();
+    });
+    watcher->setFuture(QtConcurrent::run(pool, [paths, cancelled, progress] {
+        return scanDiskUsage(paths, directorySizeMountBoundaries(), cancelled, progress);
+    }));
+}
+
 void FilePropertiesManager::inspectInternal(const QString &urlOrPath, bool cached)
 {
     if (!m_accessBusy) {
@@ -395,6 +452,7 @@ void FilePropertiesManager::inspectInternal(const QString &urlOrPath, bool cache
         m_created = m_modified = m_accessed = QDateTime();
         m_iconName.clear();
         emit propertiesChanged();
+        if (!DirectorySizeIndex::instance()->enabled()) return; // only Properties measures
         if (auto *source = cachedStats(m_path)) {
             attachCachedSource(source, generation);
             return;
@@ -464,6 +522,10 @@ void FilePropertiesManager::inspectInternal(const QString &urlOrPath, bool cache
     }
     if (!m_directory || (info.isSymLink() && !m_backgroundStats) || !info.exists()) {
         setCalculating(false);
+        return;
+    }
+    if (m_localFile && !DirectorySizeIndex::instance()->enabled()) {
+        measureOnDisk({m_path}, generation);
         return;
     }
     if (reuseStatsOrWait({m_path}, false, generation)) return;
@@ -573,6 +635,19 @@ void FilePropertiesManager::inspectSelection(const QStringList &urls)
         return a.size() == b.size() ? a < b : a.size() < b.size();
     });
     QSet<QString> countedDirectories;
+    // Bytes on disk, like the folder totals they are shown next to; two
+    // selected names of one file occupy its blocks once.
+    QSet<QPair<quint64, quint64>> countedFiles;
+    QHash<quint64, bool> reportsBlocks;
+    const auto onDisk = [&reportsBlocks](const QString &path, const struct stat &info) {
+        auto trusted = reportsBlocks.find(quint64(info.st_dev));
+        if (trusted == reportsBlocks.end()) {
+            struct statfs fs { };
+            trusted = reportsBlocks.insert(quint64(info.st_dev),
+                ::statfs(QFile::encodeName(path).constData(), &fs) != 0 || directorySizeReportsBlocks(long(fs.f_type)));
+        }
+        return qint64(directorySizeDiskBytes(info, trusted.value()));
+    };
     qint64 knownBytes = 0;
     int knownFiles = 0, knownFolders = 0;
     bool allKnown = true, hasCachedSnapshot = false;
@@ -592,7 +667,11 @@ void FilePropertiesManager::inspectSelection(const QStringList &urls)
             break;
         }
         if (S_ISREG(info.st_mode)) {
-            knownBytes += info.st_size;
+            const QPair<quint64, quint64> file(info.st_dev, info.st_ino);
+            if (info.st_nlink < 2 || !countedFiles.contains(file))
+                knownBytes += onDisk(path, info);
+            if (info.st_nlink > 1)
+                countedFiles.insert(file);
             ++knownFiles;
         } else if (S_ISDIR(info.st_mode)) {
             const auto snapshot = index->snapshot(path);
@@ -610,8 +689,9 @@ void FilePropertiesManager::inspectSelection(const QStringList &urls)
             knownFiles += snapshot.totals.files;
             knownFolders += snapshot.totals.folders + 1;
             countedDirectories.insert(path);
+        } else {
+            knownBytes += onDisk(path, info); // links and special files: their own blocks, usually none
         }
-        // Symlinks/special files are intentionally excluded, as in the index.
     }
     if (allKnown) {
         m_totalSize = knownBytes;
@@ -622,6 +702,10 @@ void FilePropertiesManager::inspectSelection(const QStringList &urls)
         m_statsState = hasCachedSnapshot ? QStringLiteral("cached") : QStringLiteral("ready");
         setCalculating(false);
         emit propertiesChanged();
+        return;
+    }
+    if (!index->enabled()) {
+        measureOnDisk(selection, generation);
         return;
     }
     // Only selections with unknown directory totals need to join the footer

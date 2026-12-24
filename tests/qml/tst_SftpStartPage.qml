@@ -35,6 +35,17 @@ Item {
             function test_root_shows_start_page_instead_of_error() {
                 const page = findChild(pane, "sftpConnections")
                 verify(!page.visible)
+                // Leaving while the first listing is still being drawn makes
+                // Qt warn about delegates it cancels; that is not tested here.
+                tryVerify(function() { return !pane.directory.loading && pane.directory.count > 0 }, 10000)
+                const grid = findChild(pane, "fileGridView")
+                let drawn = -1, unchanged = 0
+                tryVerify(function() {
+                    const now = grid.contentItem.children.length
+                    unchanged = now > 1 && now === drawn ? unchanged + 1 : 0
+                    drawn = now
+                    return unchanged >= 5
+                }, 15000)
                 pane.currentLocation = "sftp://"
                 tryCompare(page, "visible", true)
                 verify(page.active)

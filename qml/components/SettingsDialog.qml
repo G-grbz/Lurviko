@@ -29,7 +29,7 @@ GModalPopup {
         : Qt.rgba(AppTheme.accent.r, AppTheme.accent.g, AppTheme.accent.b, 0.045)
     readonly property var sections: [
         {id: "appearance", tr: "Görünüm", en: "Appearance", trDesc: "Tema, sol menü, yazı tipleri ve ikonlar", enDesc: "Theme, sidebar, fonts and icons", icon: "details.svg"},
-        {id: "behavior", tr: "Davranış", en: "Behavior", trDesc: "Tıklama ve kaydırma davranışı", enDesc: "Clicking and scrolling", icon: "behavior.svg"},
+        {id: "behavior", tr: "Davranış", en: "Behavior", trDesc: "Tıklama, kaydırma ve klasör boyutları", enDesc: "Clicking, scrolling and folder sizes", icon: "behavior.svg"},
         {id: "previews", tr: "Dosya önizlemeleri", en: "File previews", trDesc: "Önizlenecek türler ve boyut sınırları", enDesc: "Preview types and size limits", icon: "preview.svg"},
         {id: "tabs", tr: "Sekmeler ve oturum", en: "Tabs and session", trDesc: "Sekme açma ve oturumu sürdürme", enDesc: "Opening tabs and restoring the session", icon: "tab.svg"},
         {id: "operations", tr: "İşlemler", en: "Operations", trDesc: "İlerleme ve medya açma", enDesc: "Progress and opening media", icon: "actions.svg"},
@@ -158,6 +158,7 @@ GModalPopup {
     }
 
     onAboutToShow: {
+        FolderSizes.refreshCacheBytes()
         settingsSearch.text = ""
         settingsScroll.contentY = 0
         currentSection = sections[0].id
@@ -236,6 +237,11 @@ GModalPopup {
         property alias switchName: rowSwitch.objectName
         signal triggered()
         signal toggledTo(bool value)
+        // Optional button beside the switch; shown while it has a label.
+        property string actionText
+        property string actionToolTip
+        property string actionName
+        signal actionTriggered()
         onTriggered: toggledTo(!checked)
         property bool shown: true
         property bool searchHidden: false
@@ -280,6 +286,14 @@ GModalPopup {
                     basePixelSize: 11
                     wrapMode: Text.WordWrap
                 }
+            }
+            GButton {
+                objectName: row.actionName
+                visible: row.actionText.length > 0
+                text: row.actionText
+                Layout.preferredHeight: 32
+                onClicked: row.actionTriggered()
+                GToolTip { visible: parent.hovered && row.actionToolTip.length > 0; text: row.actionToolTip; delay: 450 }
             }
             GSwitch {
                 id: rowSwitch
@@ -838,6 +852,24 @@ GModalPopup {
                                         }
                                     }
                                 }
+                            }
+                            ToggleRow {
+                                objectName: "folderSizesSetting"
+                                text: dialog.t("Klasör boyutlarını sürekli hesapla", "Keep folder sizes up to date")
+                                searchKeywords: "dizin boyutu disk kullanımı işlemci cpu arka plan directory folder size usage background footer status bar"
+                                description: dialog.t("Açık klasörün diskte kapladığı alan sağ altta gösterilir; bunun için klasörler arka planda taranır. Kapalıyken arka planda hiçbir hesap yapılmaz, boyut yalnızca sağ tık → Özellikler ile o klasör için hesaplanır.",
+                                                      "Shows the space the open folder uses at the bottom right; folders are scanned in the background for this. When off, nothing is calculated in the background and a folder's size is measured only when you open its Properties.")
+                                checked: FolderSizes.enabled
+                                onToggledTo: function(value) { FolderSizes.setEnabled(value) }
+                                actionName: "folderSizesClearButton"
+                                actionText: FolderSizes.cacheBytes > 0
+                                    ? dialog.t("Temizle", "Clear") + " (" + Qt.locale().formattedDataSize(FolderSizes.cacheBytes, 1, Locale.DataSizeTraditionalFormat) + ")" : ""
+                                actionToolTip: FolderSizes.enabled
+                                    ? dialog.t("Kayıtlı klasör boyutlarını siler; boyutlar baştan hesaplanır. Dosyalarına dokunulmaz.",
+                                               "Deletes the stored folder sizes; they are calculated again. Your files are not touched.")
+                                    : dialog.t("Kayıtlı klasör boyutlarını siler ve diskte yer açar. Dosyalarına dokunulmaz.",
+                                               "Deletes the stored folder sizes and frees the space. Your files are not touched.")
+                                onActionTriggered: FolderSizes.clearCache()
                             }
                         }
 

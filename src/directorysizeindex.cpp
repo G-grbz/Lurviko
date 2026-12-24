@@ -21,6 +21,7 @@
 #include <array>
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace {
 QPointer<DirectorySizeIndex> sharedIndex;
@@ -40,6 +41,10 @@ bool within(const QString& path, const QString& root)
 }
 
 struct DirectorySizeIndex::Private {
+    bool enabled = true;
+    bool clearPending = false, clearing = false;
+    // Raised by every switch; a worker started before it must not report back.
+    quint64 epoch = 0;
     QHash<QString, DirectorySizeSnapshot> snapshots;
     QHash<QString, quint64> used;
     quint64 serial = 0;
@@ -60,6 +65,7 @@ struct DirectorySizeIndex::Private {
     // and when each was last compared and how long that took (ms).
     QSet<QString> reconcile;
     QHash<QString, QPair<qint64, qint64>> reconciled;
+    QStringList obsoleteFiles; // caches of earlier formats, removed once
     QElapsedTimer clock;
     QSet<QString> invalidatedPaths;
     QSet<QString> uncertainRoots;
@@ -170,9 +176,16 @@ DirectorySizeIndex::DirectorySizeIndex(const QString& path, QObject* parent, int
 {
     d->clock.start();
     d->watches->limit = qBound(0, directoryWatchLimit, 256);
-    d->databasePath = path.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
-            + QStringLiteral("/directory-size-index/v1.sqlite")
-                                     : QFileInfo(path).absoluteFilePath();
+    // v2 holds bytes on disk (allocated blocks, directories included). v1
+    // held logical sizes; its totals cannot be converted without reading
+    // every file again, so it is rebuilt rather than migrated and the old
+    // file (often more than a gigabyte) is removed by the first worker.
+    const QString directory = QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
+        + QStringLiteral("/directory-size-index/");
+    d->databasePath = path.isEmpty() ? directory + QStringLiteral("v2.sqlite") : QFileInfo(path).absoluteFilePath();
+    if (path.isEmpty())
+        d->obsoleteFiles = { directory + QStringLiteral("v1.sqlite"), directory + QStringLiteral("v1.sqlite-wal"),
+            directory + QStringLiteral("v1.sqlite-shm") };
     d->pool->setMaxThreadCount(1);
     d->pool->setThreadPriority(QThread::LowPriority);
     d->pool->setExpiryTimeout(1500);
@@ -215,7 +228,7 @@ DirectorySizeIndex::~DirectorySizeIndex()
         disconnect(d->peekWatcher, nullptr, this, nullptr);
     if (d->watchInstaller)
         disconnect(d->watchInstaller, nullptr, this, nullptr);
-    if (!d->peekWatcher && !d->watchInstaller)
+    if (!d->peekWatcher && !d->watchInstaller && !d->clearing)
         delete d->peekPool;
     // The worker may still hold this state while cancelling; close the fd only
     // after its final reference goes away. No filesystem wait on the UI thread.
@@ -228,8 +241,104 @@ DirectorySizeSnapshot DirectorySizeIndex::snapshot(const QString& path) const
 bool DirectorySizeIndex::busy() const { return d->watcher || d->pending || d->peekWatcher || !d->peekPaths.isEmpty(); }
 std::shared_ptr<std::atomic_int> DirectorySizeIndex::foregroundDemand() const { return d->demand; }
 
+bool DirectorySizeIndex::enabled() const { return d->enabled; }
+
+void DirectorySizeIndex::setEnabled(bool enabled)
+{
+    if (d->enabled == enabled) return;
+    d->enabled = enabled;
+    ++d->epoch;
+    if (enabled) {
+        // Nothing was recorded in the meantime, so no stored total can be
+        // trusted before it has been compared with the disk again.
+        d->session = QUuid::createUuid().toString(QUuid::Id128);
+        d->invalidateAll = true;
+        d->pending = true;
+        if (!d->watcher) d->debounce.start(200);
+        emit enabledChanged(true);
+        return;
+    }
+    d->debounce.stop();
+    d->progressTimer.stop();
+    if (d->jobCancelled) d->jobCancelled->store(true);
+    for (const auto& connection : std::as_const(d->consumerConnections)) disconnect(connection);
+    d->consumerConnections.clear();
+    d->consumers.clear();
+    d->paths.clear(); d->directories.clear(); d->verify.clear(); d->unloaded.clear();
+    d->reconcile.clear(); d->reconciled.clear();
+    d->invalidatedPaths.clear(); d->uncertainRoots.clear();
+    d->moves.clear(); d->renameSources.clear();
+    d->selections.clear(); d->activeSelections.clear();
+    d->peekPaths.clear();
+    d->activeRequested.clear(); d->activeRequestIds.clear();
+    d->progress.reset(); d->progressPath.clear();
+    d->warmupStarted = d->warmupPending = d->activeWarmup = false;
+    d->invalidateAll = d->pending = false;
+    d->used.clear();
+    const auto known = d->snapshots.keys();
+    d->snapshots.clear();
+    const auto requests = d->selectionScopes.keys();
+    d->selectionScopes.clear();
+    for (const auto& path : known) emit snapshotChanged(path);
+    for (const auto id : requests) {
+        DirectorySizeSnapshot none;
+        none.state = QStringLiteral("unavailable");
+        emit selectionReady(id, none);
+    }
+    emit enabledChanged(false);
+}
+void DirectorySizeIndex::removeObsoleteCaches()
+{
+    const auto files = std::exchange(d->obsoleteFiles, {});
+    if (files.isEmpty()) return;
+    // Unlinking a file of more than a gigabyte can take a moment.
+    d->peekPool->start([files] { for (const auto& file : files) QFile::remove(file); });
+}
+
+static QFileInfoList cacheFiles(const QString& databasePath)
+{
+    // The database with its -wal/-shm companions and damaged copies.
+    const QFileInfo database(databasePath);
+    QStringList names { database.fileName() + QLatin1Char('*') };
+    if (database.fileName() == QLatin1String("v2.sqlite"))
+        names.append(QStringLiteral("v1.sqlite*"));
+    return database.absoluteDir().entryInfoList(names, QDir::Files | QDir::NoSymLinks);
+}
+qint64 DirectorySizeIndex::cacheBytes() const
+{
+    qint64 bytes = 0;
+    for (const auto& file : cacheFiles(d->databasePath)) bytes += file.size();
+    return bytes;
+}
+void DirectorySizeIndex::clearCache()
+{
+    if (d->enabled) return;
+    d->clearPending = true;
+    startClearing();
+}
+void DirectorySizeIndex::startClearing()
+{
+    // Finishing workers call this again. No new one starts in between.
+    if (!d->clearPending || d->clearing || d->watcher || d->peekWatcher) return;
+    d->clearPending = false;
+    d->clearing = true;
+    auto* removal = new QFutureWatcher<void>(this);
+    connect(removal, &QFutureWatcher<void>::finished, this, [this, removal] {
+        removal->deleteLater();
+        d->clearing = false;
+        emit cacheCleared();
+        startClearing();
+        startPeek();
+        if (d->pending && !d->watcher) d->debounce.start(0);
+    });
+    removal->setFuture(QtConcurrent::run(d->peekPool, [path = d->databasePath] {
+        for (const auto& file : cacheFiles(path)) QFile::remove(file.absoluteFilePath());
+    }));
+}
+
 void DirectorySizeIndex::warmup(const QString& value)
 {
+    if (!d->enabled) return;
     const auto path = localPath(value);
     if (path.isEmpty() || d->warmupStarted) return;
     d->warmupStarted = true;
@@ -241,6 +350,7 @@ void DirectorySizeIndex::warmup(const QString& value)
 
 void DirectorySizeIndex::retain(QObject* consumer, const QString& value)
 {
+    if (!d->enabled) return;
     const auto path = localPath(value);
     if (d->consumers.value(consumer) == path) return;
     const bool alreadyNeeded = d->consumers.values().contains(path);
@@ -358,6 +468,7 @@ void DirectorySizeIndex::setIoBusy(QObject* producer, bool busy)
 }
 bool DirectorySizeIndex::request(const QString& value, bool force)
 {
+    if (!d->enabled) return false;
     const QString path = localPath(value);
     if (path.isEmpty())
         return false;
@@ -421,7 +532,7 @@ bool DirectorySizeIndex::request(const QString& value, bool force)
 }
 void DirectorySizeIndex::startPeek()
 {
-    if (d->peekWatcher || d->peekPaths.isEmpty())
+    if (!d->enabled || d->clearPending || d->clearing || d->peekWatcher || d->peekPaths.isEmpty())
         return;
     DirectorySizeWork work;
     work.databasePath = d->databasePath; work.session = d->session;
@@ -440,12 +551,14 @@ void DirectorySizeIndex::startPeek()
             current->calculating = true;
             emit snapshotChanged(it.key());
         }
+        startClearing();
         startPeek();
     });
     watcher->setFuture(QtConcurrent::run(d->peekPool, [work] { return readDirectorySizeSnapshots(work); }));
 }
 void DirectorySizeIndex::observePaths(const QStringList& values)
 {
+    if (!d->enabled) return;
     for (const auto& value : values) {
         const QString path = localPath(value);
         if (path.isEmpty())
@@ -498,6 +611,7 @@ void DirectorySizeIndex::observeOperation(const QStringList& paths, const QStrin
 }
 void DirectorySizeIndex::observeDirectory(const QString& value, bool forceReconciliation)
 {
+    if (!d->enabled) return;
     const QString path = localPath(value);
     if (path.isEmpty() || !d->relevant(path))
         return;
@@ -525,6 +639,7 @@ void DirectorySizeIndex::observeDirectory(const QString& value, bool forceReconc
 }
 void DirectorySizeIndex::observeMove(const QString& from, const QString& to)
 {
+    if (!d->enabled) return;
     const QString source = localPath(from), destination = localPath(to);
     if (source.isEmpty() || destination.isEmpty() || (!d->relevant(source) && !d->relevant(destination)))
         return;
@@ -544,6 +659,7 @@ void DirectorySizeIndex::observeMove(const QString& from, const QString& to)
 }
 void DirectorySizeIndex::verifyAll()
 {
+    if (!d->enabled) return;
     // An overflow can also lose changes for roots evicted from the hot cache.
     // A new verification epoch makes those disk records recheck on next use.
     d->session = QUuid::createUuid().toString(QUuid::Id128);
@@ -565,6 +681,7 @@ void DirectorySizeIndex::verifyAll()
 }
 void DirectorySizeIndex::recoverLostEvents()
 {
+    if (!d->enabled) return;
     // Native watches cover only the visible directories (non-recursively), so
     // a kernel queue overflow can only have lost changes inside them. Reconcile
     // exactly those directories; verifyAll() would re-stat every cached tree.
@@ -586,6 +703,7 @@ void DirectorySizeIndex::recoverLostEvents()
 }
 void DirectorySizeIndex::revalidateVisible()
 {
+    if (!d->enabled) return;
     // Returning from a terminal or another file manager is the moment their
     // changes below the visible directories become interesting.
     const QSet<QString> visible(d->consumers.cbegin(), d->consumers.cend());
@@ -605,6 +723,7 @@ int DirectorySizeIndex::activeWatchCount() const
 }
 void DirectorySizeIndex::invalidateAllCached()
 {
+    if (!d->enabled) return;
     for (auto it = d->snapshots.begin(); it != d->snapshots.end(); ++it) {
         it->complete = false; it->state = "cached";
         emit snapshotChanged(it.key());
@@ -614,6 +733,7 @@ void DirectorySizeIndex::invalidateAllCached()
 }
 quint64 DirectorySizeIndex::inspectSelection(const QStringList& values)
 {
+    if (!d->enabled) return 0;
     QStringList paths;
     for (const auto& value : values) {
         const auto path = localPath(value);
@@ -725,7 +845,7 @@ void DirectorySizeIndex::readEvents()
 }
 void DirectorySizeIndex::startPending()
 {
-    if (d->watcher || !d->pending)
+    if (!d->enabled || d->clearPending || d->clearing || d->watcher || !d->pending)
         return;
     d->pending = false;
     DirectorySizeWork work;
@@ -759,6 +879,8 @@ void DirectorySizeIndex::startPending()
     for (const auto& path : std::as_const(d->reconcile))
         if (work.requested.contains(path)) work.reconcile.push_back(path);
     d->reconcile.clear();
+    work.obsoleteFiles = d->obsoleteFiles;
+    d->obsoleteFiles.clear();
     work.peek = d->unloaded.values();
     d->unloaded.clear();
     work.paths = d->paths.values();
@@ -816,8 +938,16 @@ void DirectorySizeIndex::startPending()
     }
     d->progressTimer.start();
     auto* watcher = d->watcher = new QFutureWatcher<DirectorySizeWorkResult>(this);
-    connect(watcher, &QFutureWatcher<DirectorySizeWorkResult>::finished, this, [this, watcher, work] {
+    connect(watcher, &QFutureWatcher<DirectorySizeWorkResult>::finished, this, [this, watcher, work, epoch = d->epoch] {
         const auto result = watcher->result();
+        if (epoch != d->epoch) {
+            // Sizes were switched off (and perhaps on again) meanwhile.
+            d->watcher = nullptr; watcher->deleteLater();
+            d->jobCancelled.reset();
+            startClearing();
+            if (d->pending) d->debounce.start(0);
+            return;
+        }
         d->activeWarmup = false;
         d->activeSelections.clear();
         if (result.error == "Cancelled") {

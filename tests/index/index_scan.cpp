@@ -1,7 +1,9 @@
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QCryptographicHash>
+#include <QDir>
 #include <QFile>
+#include <QSet>
 #include <QTemporaryDir>
 #include <QElapsedTimer>
 #include <QSettings>
@@ -15,10 +17,12 @@
 #include <QDateTime>
 #include <QtConcurrent>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #if defined(Q_OS_LINUX)
 #include <sys/xattr.h>
 #endif
 #include <cstdio>
+#include <functional>
 #define private public
 #include "contentindexmodel.h"
 #undef private
@@ -384,11 +388,25 @@ int main(int argc, char **argv) {
     auto *sizes = DirectorySizeIndex::instance();
     QObject sizeReader; sizes->retain(&sizeReader, separate.path());
     sizes->request(separate.path());
-    qint64 expectedBytes = 0;
-    for (auto it = suffixes.constBegin(); it != suffixes.constEnd(); ++it) {
-        const QFileInfo file(separate.path() + "/" + it.key() + "/sample" + it.value());
-        if (file.isFile()) expectedBytes += file.size();
-    }
+    // The size service reports bytes on disk, as `du -sB1` does: allocated
+    // blocks of files and directories, a file with several names once.
+    const std::function<qint64(const QString &, QSet<QPair<quint64, quint64>> &)> walk
+        = [&](const QString &path, QSet<QPair<quint64, quint64>> &seen) -> qint64 {
+        struct stat st {};
+        if (::lstat(QFile::encodeName(path).constData(), &st) != 0) return 0;
+        if (!S_ISDIR(st.st_mode)) {
+            const QPair<quint64, quint64> file(st.st_dev, st.st_ino);
+            if (st.st_nlink > 1 && seen.contains(file)) return 0;
+            if (st.st_nlink > 1) seen.insert(file);
+            return qint64(st.st_blocks) * 512;
+        }
+        qint64 total = qint64(st.st_blocks) * 512;
+        for (const auto &name : QDir(path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
+            total += walk(path + "/" + name, seen);
+        return total;
+    };
+    const auto usage = [&](const QString &path) { QSet<QPair<quint64, quint64>> seen; return walk(path, seen); };
+    const qint64 expectedBytes = usage(separate.path());
     if (!waitFor([&] { return !sizes->busy() && sizes->snapshot(separate.path()).complete; })) return 21;
     if (sizes->snapshot(separate.path()).totals.bytes != expectedBytes) return 22;
     int sizeUpdates = 0;
@@ -401,9 +419,12 @@ int main(int argc, char **argv) {
     sizes->setWatchedDirectories(&sizeReader, {separate.path() + "/documents"});
     if (!waitFor([&] { return sizes->activeWatchCount() >= 2; })) return 29;
     makeFile(unindexed, 19);
-    if (!waitFor([&] { return !sizes->busy() && sizes->snapshot(separate.path()).totals.bytes == expectedBytes + 19; })) return 26;
+    const qint64 grownBytes = usage(separate.path());
+    if (grownBytes <= expectedBytes) return 34;
+    if (!waitFor([&] { return !sizes->busy() && sizes->snapshot(separate.path()).totals.bytes == grownBytes; })) return 26;
     if (!QFile::remove(unindexed)) return 27;
-    if (!waitFor([&] { return !sizes->busy() && sizes->snapshot(separate.path()).totals.bytes == expectedBytes; })) return 28;
+    if (!waitFor([&] { return !sizes->busy() && sizes->snapshot(separate.path()).totals.bytes == usage(separate.path()); })) return 28;
+    if (usage(separate.path()) >= grownBytes) return 35;
     std::fprintf(stderr, "Shared size updates, category-only removal safety and files outside the category index passed\n");
 #endif
     return 0;

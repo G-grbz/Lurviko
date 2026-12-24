@@ -10,6 +10,8 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QSet>
+#include <QStandardPaths>
 #include <QTimer>
 #include <QWheelEvent>
 #include <cstdio>
@@ -41,6 +43,33 @@ static int modeOf(const QString &path) {
     require(::stat(QFile::encodeName(path).constData(), &st) == 0, "fixture stat succeeds");
     return st.st_mode & 07777;
 }
+// Blocks of one entry itself.
+static qint64 own(const QString &path) {
+    struct stat st {};
+    return ::lstat(QFile::encodeName(path).constData(), &st) == 0 ? qint64(st.st_blocks) * 512 : 0;
+}
+// What `du -sB1 path` reports: the allocated blocks of the entry and of
+// everything below it, directories included, a file with several names once.
+static qint64 usage(const QString &path, QSet<QPair<quint64, quint64>> &seen) {
+    struct stat st {};
+    if (::lstat(QFile::encodeName(path).constData(), &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) {
+        if (st.st_nlink > 1) {
+            const QPair<quint64, quint64> file(st.st_dev, st.st_ino);
+            if (seen.contains(file)) return 0;
+            seen.insert(file);
+        }
+        return qint64(st.st_blocks) * 512;
+    }
+    qint64 total = qint64(st.st_blocks) * 512;
+    for (const auto &name : QDir(path).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot))
+        total += usage(path + "/" + name, seen);
+    return total;
+}
+static qint64 usage(const QString &path) {
+    QSet<QPair<quint64, quint64>> seen;
+    return usage(path, seen);
+}
 static double cpuSeconds() {
     rusage usage{}; getrusage(RUSAGE_SELF, &usage);
     return usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1e6
@@ -63,17 +92,53 @@ int main(int argc, char **argv) {
         require(file.open(QIODevice::WriteOnly) && file.write(QByteArray(entry.second, 'x')) == entry.second, "size fixture bytes");
     }
     require(::symlink(QFile::encodeName(sizeRoot).constData(), QFile::encodeName(sizeRoot + "/loop").constData()) == 0, "size symlink loop fixture");
+    {
+        // Folder sizes are off by default: Properties measures the chosen
+        // items directly and the size service is not involved at all.
+        require(!FolderSizeSettings::instance()->enabled() && !DirectorySizeIndex::instance()->enabled(),
+                "folder sizes are off by default");
+        FilePropertiesManager footer, direct;
+        direct.setStatsSource(&footer);
+        footer.inspectCached(sizeRoot);
+        require(!footer.calculating() && !footer.statsAvailable() && !footer.restoreCachedStats(sizeRoot),
+                "nothing is calculated for the visible folder while folder sizes are off");
+        direct.inspect(sizeRoot);
+        require(direct.calculating() && until([&] { return direct.statsReady(); }), "one folder is measured on request");
+        require(direct.totalSize() == usage(sizeRoot) && direct.fileCount() == 3 && direct.folderCount() == 2
+                && direct.statsState() == "ready", "a direct measurement is exact");
+        direct.inspectSelection({sizeRoot + "/visible.txt", sizeRoot + "/nested", sizeRoot + "/nested/deeper"});
+        require(until([&] { return direct.statsReady(); })
+                && direct.totalSize() == own(sizeRoot + "/visible.txt") + usage(sizeRoot + "/nested")
+                && direct.fileCount() == 2 && direct.folderCount() == 2, "a selection is measured directly");
+        direct.inspect(sizeRoot);
+        direct.cancelInspection();
+        pause(100);
+        require(!direct.calculating() && !direct.statsReady(), "closing Properties drops the measurement");
+        direct.inspectSelection({sizeRoot + "/visible.txt", sizeRoot + "/.hidden"});
+        require(direct.statsReady() && !direct.calculating(), "plain files need no scan");
+        const auto cache = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
+        require(!DirectorySizeIndex::instance()->busy() && !QDir(cache + "/directory-size-index").exists(),
+                "no size database appears while folder sizes are off");
+        FolderSizeSettings::instance()->setEnabled(true);
+        std::fprintf(stderr, "PASS: folder sizes off by default, direct exact measurements, idle size service\n");
+    }
     FilePropertiesManager directoryStats, sharedProperties;
     sharedProperties.setStatsSource(&directoryStats);
     directoryStats.inspect(sizeRoot);
     sharedProperties.inspectSelection({sizeRoot + "/visible.txt", sizeRoot + "/nested"});
     require(until([&] { return directoryStats.statsReady() && sharedProperties.statsReady(); }), "in-flight size request is shared");
-    require(directoryStats.totalSize() == 15 && sharedProperties.totalSize() == 8, "recursive size includes hidden files without following symlinks; subsets stay exact");
+    // Sizes are bytes on disk, as `du` reports them: whole blocks, and the folders themselves.
+    const qint64 visibleBytes = own(sizeRoot + "/visible.txt"), hiddenBytes = own(sizeRoot + "/.hidden"),
+        nestedBytes = usage(sizeRoot + "/nested");
+    require(visibleBytes >= 3 && visibleBytes % 512 == 0, "size fixture occupies whole blocks");
+    require(directoryStats.totalSize() == usage(sizeRoot) && sharedProperties.totalSize() == visibleBytes + nestedBytes,
+            "recursive size includes hidden files without following symlinks; subsets stay exact");
     sharedProperties.inspectSelection({sizeRoot + "/visible.txt", sizeRoot + "/.hidden", sizeRoot + "/nested", sizeRoot + "/loop"});
-    require(!sharedProperties.calculating() && sharedProperties.totalSize() == 15, "all-selected Properties reuses ready footer bytes synchronously");
+    require(!sharedProperties.calculating() && sharedProperties.totalSize() == usage(sizeRoot) - own(sizeRoot),
+            "all-selected Properties reuses ready footer bytes synchronously: everything but the folder itself");
     require(sharedProperties.fileCount() == 3 && sharedProperties.folderCount() == 2, "shared snapshot preserves file/folder counts");
     sharedProperties.inspect(sizeRoot + "/nested");
-    require(!sharedProperties.calculating() && sharedProperties.totalSize() == 5 && sharedProperties.folderCount() == 1, "single subfolder reuses snapshot excluding its root count");
+    require(!sharedProperties.calculating() && sharedProperties.totalSize() == nestedBytes && sharedProperties.folderCount() == 1, "single subfolder reuses snapshot excluding its root count");
     {
         // kio-admin locations are the same local filesystem: Properties show
         // local contents/sizes from the shared index instead of KIO's 4 KiB.
@@ -82,12 +147,12 @@ int main(int argc, char **argv) {
         adminProperties.inspect(QStringLiteral("admin://") + sizeRoot + "/nested");
         require(until([&] { return adminProperties.statsReady() || adminProperties.statsAvailable(); }),
                 "admin:/// folder Properties obtain index statistics");
-        require(adminProperties.allLocal() && adminProperties.totalSize() == 5 && adminProperties.fileCount() == 1
+        require(adminProperties.allLocal() && adminProperties.totalSize() == nestedBytes && adminProperties.fileCount() == 1
                 && adminProperties.folderCount() == 1, "admin:/// folder shows the same contents as the local path");
         adminProperties.inspectSelection({QStringLiteral("admin://") + sizeRoot + "/visible.txt",
                                           QStringLiteral("admin://") + sizeRoot + "/nested"});
         require(until([&] { return adminProperties.statsReady(); }) && adminProperties.allLocal()
-                && adminProperties.totalSize() == 8, "admin:/// multi-selection is counted like the local selection");
+                && adminProperties.totalSize() == visibleBytes + nestedBytes, "admin:/// multi-selection is counted like the local selection");
     }
     directoryStats.inspect(sizeRoot);
     sharedProperties.inspectSelection({sizeRoot + "/visible.txt", sizeRoot + "/nested"});
@@ -101,9 +166,9 @@ int main(int argc, char **argv) {
     instantSelection.setStatsSource(&directoryStats);
     instantSelection.inspectSelection({sizeRoot + "/visible.txt", sizeRoot + "/.hidden"});
     require(instantSelection.statsReady() && !instantSelection.calculating()
-            && instantSelection.totalSize() == 10 && instantSelection.fileCount() == 2
+            && instantSelection.totalSize() == visibleBytes + hiddenBytes && instantSelection.fileCount() == 2
             && instantSelection.folderCount() == 0,
-            "ordinary file selection sums lstat sizes immediately without queuing a scan");
+            "ordinary file selection sums lstat block counts immediately without queuing a scan");
     // A previously inspected directory's recursive size must be just as
     // reusable, including its own folder and all nested hidden entries.
     FilePropertiesManager inspectedChild, cachedSelection;
@@ -111,13 +176,13 @@ int main(int argc, char **argv) {
     require(until([&] { return inspectedChild.statsReady(); }), "single child inspection completes");
     cachedSelection.inspectSelection({sizeRoot + "/nested", sizeRoot + "/visible.txt"});
     require(cachedSelection.statsReady() && !cachedSelection.calculating()
-            && cachedSelection.totalSize() == 8 && cachedSelection.fileCount() == 2
+            && cachedSelection.totalSize() == visibleBytes + nestedBytes && cachedSelection.fileCount() == 2
             && cachedSelection.folderCount() == 2,
             "selection reuses previously inspected directory snapshot immediately");
     cachedSelection.inspectSelection({sizeRoot + "/nested", sizeRoot + "/nested/deeper",
                                       sizeRoot + "/visible.txt"});
     require(cachedSelection.statsReady() && !cachedSelection.calculating()
-            && cachedSelection.totalSize() == 8 && cachedSelection.folderCount() == 2,
+            && cachedSelection.totalSize() == visibleBytes + nestedBytes && cachedSelection.folderCount() == 2,
             "reused snapshots do not double-count selected descendants");
 
     std::fprintf(stderr, "PASS: shared recursive footer/Properties snapshot, hidden subsets, symlink exclusion and independent consumer cancellation\n");
@@ -131,7 +196,8 @@ int main(int argc, char **argv) {
     QString linkSeed = seed;
     for (int index = 0; index < 80000; ++index) {
         // Keep each inode below filesystem hard-link limits (notably ext4
-        // under CI's overlayfs), without changing the scanned logical totals.
+        // under CI's overlayfs). Four files under 80,001 names: the tree
+        // occupies those four files and its directories, not 80,001 copies.
         if (index > 0 && index % 20000 == 0) {
             linkSeed = base + "-size-seed-" + QString::number(index);
             require(QFile::copy(seed, linkSeed), "additional size seed created outside scanned tree");
@@ -139,6 +205,8 @@ int main(int argc, char **argv) {
         require(::link(QFile::encodeName(linkSeed).constData(), QFile::encodeName(idleChild + "/item-" + QString::number(index)).constData()) == 0,
                 "cached-tree hardlink fixture created");
     }
+    const qint64 idleBytes = usage(idleRoot);
+    require(idleBytes >= 4 * own(seed) && idleBytes < 80001 * own(seed) / 100, "hard-link fixture occupies its files once");
     FilePropertiesManager idleStats, demandingProperties;
     idleStats.setProperty("backgroundStats", true);
     demandingProperties.setStatsSource(&idleStats);
@@ -147,7 +215,7 @@ int main(int argc, char **argv) {
     const auto progressConnection = QObject::connect(&idleStats, &FilePropertiesManager::propertiesChanged, [&] {
         if (!idleStats.calculating() || idleStats.statsAvailable() || idleStats.fileCount() == 0) return;
         require(!idleStats.statsReady(), "partial bytes never become a reusable final snapshot");
-        require(idleStats.totalSize() >= lastPartialBytes && idleStats.totalSize() <= 80001,
+        require(idleStats.totalSize() >= lastPartialBytes && idleStats.totalSize() <= idleBytes,
                 "background progress is a monotonic lower bound of the final total");
         lastPartialBytes = idleStats.totalSize();
         ++partialUpdates;
@@ -166,18 +234,18 @@ int main(int argc, char **argv) {
     const qint64 backgroundMs = scanClock.elapsed();
     const double workCpu = cpuSeconds() - beforeCpu;
     std::fprintf(stderr, "SHARED SIZE: %lld ms for 80k files, %.4f CPU seconds\n", backgroundMs, workCpu);
-    require(idleStats.totalSize() == 80001 && idleStats.fileCount() == 80001 && idleStats.folderCount() == 2,
-            "shared scan preserves exact recursive logical totals");
+    require(idleStats.totalSize() == idleBytes && idleStats.fileCount() == 80001 && idleStats.folderCount() == 2,
+            "shared scan reports exactly what the tree occupies on disk");
     require(partialUpdates <= backgroundMs / 450 + 1, "size progress publishes at most twice a second");
-    require(DirectorySizeIndex::instance()->snapshot(idleRoot).totals.bytes == 80001,
+    require(DirectorySizeIndex::instance()->snapshot(idleRoot).totals.bytes == idleBytes,
             "direct disk Properties uses the central index rather than a second scan pool");
     QObject::disconnect(progressConnection);
     demandingProperties.inspect(idleRoot + "/alt öğe");
     require(until([&] { return demandingProperties.statsReady(); }, 10000)
-            && demandingProperties.totalSize() == 80000 && demandingProperties.fileCount() == 80000,
+            && demandingProperties.totalSize() == usage(idleRoot + "/alt öğe") && demandingProperties.fileCount() == 80000,
             "Properties reuses the footer's selected child subtotal");
     demandingProperties.cancelInspection();
-    require(idleStats.statsReady() && idleStats.totalSize() == 80001,
+    require(idleStats.statsReady() && idleStats.totalSize() == idleBytes,
             "closing a consumer preserves the footer's result");
     std::fprintf(stderr, "PASS: direct Properties shares the bounded index, exact totals and consumer cancellation\n");
     // Ready totals are shared through source wrappers, survive detachment and
@@ -202,19 +270,23 @@ int main(int argc, char **argv) {
     require(cachedReader.restoreCachedStats(idleRoot), "returning restores the cached result or in-flight scan immediately");
     require(until([&] { return cachedReader.statsReady(); }, 20000),
             "returning reuses the central cached result");
-    require(cachedReader.totalSize() == 80001, "cached recursive total is exact");
+    require(cachedReader.totalSize() == idleBytes, "cached recursive total is exact");
     cachedReader.cancelInspection();
     const int completedRestarts = cacheRestarts;
     require(cachedReader.restoreCachedStats(idleRoot) && cachedReader.statsReady() && !cachedReader.calculating()
             && cacheRestarts == completedRestarts, "completed totals return synchronously without a new worker");
     otherReader.inspectCached(idleChild);
-    require(until([&] { return otherReader.statsReady(); }, 20000) && otherReader.totalSize() == 80000,
+    require(until([&] { return otherReader.statsReady(); }, 20000) && otherReader.totalSize() == usage(idleChild),
             "huge flat directories retain exact totals with bounded subtotal storage");
     FilePropertiesManager flatSubset;
     flatSubset.setStatsSource(&otherReader);
     flatSubset.inspectSelection({idleChild + "/item-0", idleChild + "/item-79999"});
-    require(until([&] { return flatSubset.statsReady(); }) && flatSubset.totalSize() == 2,
+    require(until([&] { return flatSubset.statsReady(); }) && flatSubset.totalSize() == 2 * own(seed),
             "subsets spanning cached and uncached children still get exact Properties totals");
+    // Two names of the same file occupy it once.
+    flatSubset.inspectSelection({idleChild + "/item-0", idleChild + "/item-1"});
+    require(until([&] { return flatSubset.statsReady(); }) && flatSubset.totalSize() == own(seed) && flatSubset.fileCount() == 2,
+            "two selected names of one file are counted once");
     otherReader.cancelInspection();
     require(until([&] { return !DirectorySizeIndex::instance()->busy(); }), "navigation metadata checks settle");
     const int restartsBeforeDelta = cacheRestarts;
@@ -226,7 +298,9 @@ int main(int argc, char **argv) {
             "nested cache invalidation fixture created");
     cachedReader.invalidateCachedStats(added);
     cachedReader.inspectCached(idleRoot);
-    require(until([&] { return cachedReader.statsReady() && cachedReader.totalSize() == 80002; }, 20000)
+    // One more name of a file that is already there: one more file, no more data.
+    require(until([&] { return cachedReader.statsReady() && cachedReader.fileCount() == 80002
+                && cachedReader.totalSize() == usage(idleRoot); }, 20000)
             && cacheRestarts == restartsBeforeDelta + 1 && deltaListings == 0,
             "nested operations apply one delta without restarting or relisting the cached tree");
     QObject::disconnect(deltaConnection);
@@ -254,7 +328,7 @@ int main(int argc, char **argv) {
     auto cancelledSize = std::make_shared<std::atomic_bool>(false);
     const auto wideSize = scanDirectorySize(wideRoot, cancelledSize,
         std::make_shared<std::atomic_int>(1), std::make_shared<DirectorySizeProgress>(), true);
-    require(wideSize.bytes == 4112 && wideSize.files == 4112 && wideSize.folders == 4112
+    require(wideSize.bytes == usage(wideRoot) && wideSize.files == 4112 && wideSize.folders == 4112
             && wideSize.children.size() == 4096,
             "bounded child storage still counts every descendant in omitted branches");
     std::fprintf(stderr, "PASS: bounded subtotal storage preserves totals beyond 4096 nested branches\n");
@@ -397,7 +471,9 @@ int main(int argc, char **argv) {
     require(manager.multiple() && manager.selectionCount() == 4 && manager.selectedFolders() == 1
             && manager.selectedFiles() == 2 && manager.selectedLinks() == 1, "selection counts deduplicate paths and classify links separately");
     require(manager.commonLocation().isEmpty() && until([&] { return !manager.calculating(); }), "mixed locations and asynchronous totals settle");
-    require(manager.totalSize() == 18 && manager.fileCount() == 3 && manager.folderCount() == 1,
+    // The link counts with its own blocks (a long target takes one), never with its target's.
+    require(manager.totalSize() == usage(tree) + own(third) + own(bulkLink)
+            && manager.fileCount() == 3 && manager.folderCount() == 1,
             "parent/child selection counted once and external symlink target excluded from total");
     require(manager.permissionsEditable() && manager.mixedPermissionMask() != 0, "mixed editable modes recognized");
     require(!manager.setPermissionMode(0777) && !manager.setFolderIcon("folder") && !manager.setLinkTarget(path),
@@ -570,8 +646,47 @@ ApplicationWindow {
     eval("selectAll(); showPropertiesForSelection()");
     auto sizeDialog = pane->findChild<QObject *>("filePropertiesDialog");
     require(sizeDialog && until([&] { return sizeDialog->property("opened").toBool(); }), "all-selected Properties opens");
-    require(!eval("fileProperties.calculating").toBool() && eval("fileProperties.totalSize").toLongLong() == footerStats->totalSize(), "all-selected real Properties uses the footer snapshot without a new scan");
+    // The footer is the folder as `du` sees it; the selection is everything in it, without the folder's own blocks.
+    require(!eval("fileProperties.calculating").toBool()
+            && eval("fileProperties.totalSize").toLongLong() == footerStats->totalSize() - own(base),
+            "all-selected real Properties uses the footer snapshot without a new scan");
     QMetaObject::invokeMethod(sizeDialog, "close");
+    {
+        require(until([&] { return !DirectorySizeIndex::instance()->busy(); }), "size service settles before it is switched off");
+        int sizeJobs = 0;
+        const auto jobs = QObject::connect(DirectorySizeIndex::instance(), &DirectorySizeIndex::workCompleted,
+            [&](qint64, qint64) { ++sizeJobs; });
+        FolderSizeSettings::instance()->setEnabled(false);
+        require(!footerLabel->isVisible() && !footerStats->calculating() && !footerStats->statsAvailable(),
+                "switching folder sizes off removes the footer size at once");
+        directory->refresh(); pane->setVisible(false); pause(30); pane->setVisible(true);
+        eval("scheduleDirectorySize(true)");
+        pause(700);
+        require(!footerLabel->isVisible() && !footerStats->calculating() && sizeJobs == 0
+                && !DirectorySizeIndex::instance()->busy(), "refreshing and showing a pane calculates nothing while off");
+        const int row = directory->indexOfUrl(QUrl::fromLocalFile(folder).toString());
+        require(row >= 0 && QMetaObject::invokeMethod(pane, "selectIndex", Q_ARG(QVariant, QVariant(row)),
+                    Q_ARG(QVariant, QVariant(0))), "folder selected while sizes are off");
+        eval("showPropertiesForSelection()");
+        require(until([&] { return sizeDialog->property("opened").toBool() && eval("fileProperties.statsReady").toBool(); })
+                && eval("fileProperties.totalSize").toLongLong() == usage(folder) && sizeJobs == 0,
+                "Properties still measures the chosen folder while folder sizes are off");
+        QMetaObject::invokeMethod(sizeDialog, "close");
+        QObject::disconnect(jobs);
+        auto sizes = FolderSizeSettings::instance();
+        sizes->refreshCacheBytes();
+        require(sizes->cacheBytes() > 0, "stored sizes are kept when the setting is switched off");
+        sizes->clearCache();
+        require(until([&] { return sizes->cacheBytes() == 0; }) && !sizes->enabled(), "clearing deletes the stored sizes");
+        sizes->setEnabled(true);
+        require(until([&] { return footerStats->statsReady() && footerStats->totalSize() == usage(base); }, 20000),
+                "sizes are collected anew after clearing");
+        sizes->clearCache();
+        require(sizes->enabled(), "clearing leaves the setting on");
+        require(until([&] { return footerLabel->isVisible() && footerStats->statsReady()
+                    && footerStats->totalSize() == usage(base); }, 20000), "switching them on brings the footer size back");
+        std::fprintf(stderr, "PASS: footer hidden and idle while folder sizes are off, restored when switched on\n");
+    }
     const auto select = [&](const QString &name) {
         const int index = directory->indexOfUrl(QUrl::fromLocalFile(base + "/" + name).toString());
         require(index >= 0 && QMetaObject::invokeMethod(pane, "selectIndex", Q_ARG(QVariant, QVariant(index)), Q_ARG(QVariant, QVariant(0))), "fixture selected");

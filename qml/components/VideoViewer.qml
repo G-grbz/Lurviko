@@ -5,6 +5,7 @@ import QtQuick.Dialogs
 import QtQuick.Effects
 import QtQuick.Window
 import QtQml
+import QtCore
 import QtMultimedia
 import Lurviko.App
 import Lurviko.Backend
@@ -80,6 +81,37 @@ Popup {
     readonly property var chapters: chapterReader.chapters
     readonly property int activeChapterIndex: chapters.length ? chapterReader.chapterAt(player.position) : -1
     property var normalOverlayParent: null
+    // Browsing continues while the video plays (see docs/video-while-browsing.md):
+    //   full    the viewer covers the main window (default)
+    //   mini    no picture; playback pauses and the sidebar card controls it
+    //   pip     small floating picture inside the main window
+    //   split   the picture fills splitSlot, next to the current page
+    //   window  independent window with its own title bar
+    // Only the window-wide player in Main.qml turns this on. The Private Vault
+    // viewer must end with its page, so it always stays "full".
+    property bool browseAlong: false
+    property Item splitSlot: null
+    property string presentation: "full"
+    // The last mode with a picture; "mini" returns to it.
+    property string restorePresentation: "full"
+    // Minimizing paused a playing video, so showing it again resumes it.
+    property bool pausedByMinimize: false
+    property var browserFocusItem: null
+    // Without room for the split the picture floats until there is room again.
+    readonly property string placement: viewerFullScreen ? "fullscreen"
+        : presentation === "split" && !splitSlot ? "pip" : presentation
+    readonly property bool overWorkspace: placement === "mini" || placement === "pip" || placement === "split"
+    // Playback keys belong to the video only while it is what the user is
+    // looking at; otherwise Space, arrows, Escape and F11 stay with the files.
+    readonly property bool capturesKeyboard: visible
+        && (placement === "full" || placement === "fullscreen"
+            || (placement === "window" && viewerWindow.active))
+    readonly property bool compactChrome: placement === "pip"
+        || ((placement === "split" || placement === "window") && (width < 860 || height < 430))
+    property real pipAspect: 16 / 9
+    readonly property int pipMargin: 16
+    readonly property int pipBottomMargin: 48  // keeps the status bar readable
+    readonly property size pipSize: pipSizeFor(pipSettings.longSide, parent ? parent.width : 0, parent ? parent.height : 0)
     property bool controlsVisible: true
     property bool controlsSettling: false
     property bool pauseScreenVisible: false
@@ -188,13 +220,17 @@ Popup {
 
     parent: viewerFullScreen && viewerFullScreenWindow.contentItem
             ? viewerFullScreenWindow.contentItem
+            : presentation === "window" ? viewerWindow.contentItem
+            : presentation === "split" && splitSlot ? splitSlot
             : (normalOverlayParent || Overlay.overlay)
-    x: 0
-    y: 0
-    width: parent ? parent.width : 0
-    height: parent ? parent.height : 0
-    modal: true
-    focus: true
+    // Minimized: outside the window instead of zero-sized, so nothing in it
+    // is laid out for an impossible size and no click can reach it.
+    x: placement === "mini" ? -20000 : placement === "pip" && parent ? pipMargin + pipSettings.positionX * pipFreeWidth(width) : 0
+    y: placement === "pip" && parent ? pipMargin + pipSettings.positionY * pipFreeHeight(height) : 0
+    width: !parent ? 0 : placement === "mini" ? 640 : placement === "pip" ? pipSize.width : parent.width
+    height: !parent ? 0 : placement === "mini" ? 360 : placement === "pip" ? pipSize.height : parent.height
+    modal: placement === "full" || placement === "fullscreen"
+    focus: !overWorkspace
     padding: 0
     closePolicy: Popup.NoAutoClose
 
@@ -209,6 +245,7 @@ Popup {
     readonly property real duration: player.duration
     readonly property real position: player.position
     readonly property real volume: audioOutput.volume
+    readonly property bool muted: audioOutput.muted
     readonly property string currentArtwork: String(pauseMetadata.artworkUrl || pauseMetadata.posterUrl
                                                    || pauseMetadata.backdropUrl || thumbSource(currentItem) || "")
     readonly property var sessionMetadata: ({
@@ -1021,6 +1058,97 @@ Popup {
         lastPointerSceneX = p.x
         lastPointerSceneY = p.y
     }
+    function pipSizeFor(longSide, areaWidth, areaHeight) {
+        const w = pipAspect >= 1 ? longSide : longSide * pipAspect
+        const h = w / pipAspect
+        const fit = Math.min(1, areaWidth * 0.8 / w, areaHeight * 0.8 / h)
+        return Qt.size(Math.round(w * fit), Math.round(h * fit))
+    }
+    function pipFreeWidth(w) { return Math.max(1, (parent ? parent.width : 0) - w - 2 * pipMargin) }
+    function pipFreeHeight(h) { return Math.max(1, (parent ? parent.height : 0) - h - pipMargin - pipBottomMargin) }
+    // Stored as a share of the free space, so the picture keeps its corner
+    // when the window is resized.
+    function movePip(left, top) {
+        pipSettings.positionX = Math.max(0, Math.min(1, (left - pipMargin) / pipFreeWidth(pipSize.width)))
+        pipSettings.positionY = Math.max(0, Math.min(1, (top - pipMargin) / pipFreeHeight(pipSize.height)))
+    }
+    function resizePip(longSide) { pipSettings.longSide = Math.max(300, Math.min(1200, longSide)) }
+
+    function closeChildPopups() {
+        chapterPopup.close()
+        audioTrackPopup.close()
+        subtitleTrackPopup.close()
+        subtitleAiSubtitlePopup.close()
+        subtitleStylePopup.close()
+        subtitleStyleFontPicker.close()
+        subtitleStyleColorDialog.close()
+    }
+    function setPresentation(mode) {
+        if (["full", "mini", "pip", "split", "window"].indexOf(mode) < 0) return
+        if (!browseAlong && mode !== "full") return
+        if (mode === "split" && !splitSlot) mode = "pip"
+        if (!visible || movingToWindow || (mode === presentation && !viewerFullScreen)) return
+        closeChildPopups()
+        const fromOtherWindow = viewerFullScreen || presentation === "window"
+        if (!fromOtherWindow && mode !== "window") { applyPresentation(mode); return }
+        // Same hand-over between scene graphs as toggleHostFullScreen().
+        movingToWindow = true
+        Qt.callLater(function() {
+            if (!viewer.visible) { viewer.movingToWindow = false; return }
+            viewer.viewerFullScreen = false
+            viewerFullScreenWindow.hide()
+            viewer.applyPresentation(mode)
+            Qt.callLater(function() {
+                viewer.movingToWindow = false
+                const target = mode === "window" ? viewerWindow : (fromOtherWindow ? viewer.hostWindow : null)
+                if (target) { target.raise(); target.requestActivate() }
+            })
+        })
+    }
+    function applyPresentation(mode) {
+        if (mode !== "mini") restorePresentation = mode
+        pauseScreenVisible = false
+        lastPointerSceneX = -1
+        lastPointerSceneY = -1
+        if (mode === "mini" && playing) {
+            pausedByMinimize = true
+            player.pause()
+        }
+        presentation = mode
+        if (mode !== "mini" && pausedByMinimize) {
+            pausedByMinimize = false
+            player.play()
+        }
+        revealControls()
+        if (mode === "full") forceActiveFocus()
+        else returnFocusToBrowser()
+    }
+    function returnFocusToBrowser() {
+        // The item may have gone with its page; the window knows the new one.
+        if (browserFocusItem && browserFocusItem.visible) browserFocusItem.forceActiveFocus()
+        else if (hostWindow && typeof hostWindow.focusCurrentPage === "function") hostWindow.focusCurrentPage()
+    }
+    function restorePicture() { if (presentation === "mini") setPresentation(restorePresentation) }
+    // Start a video from any page. An open player keeps its mode, so the next
+    // video continues in the same corner, side or window.
+    function openFiles(list, index) {
+        if (index < 0 || index >= list.length) return
+        if (visible) {
+            if (currentUrl.length && currentUrl === String(list[index].url || "")) {
+                restorePicture()
+                play()
+                return
+            }
+            saveResumePosition()
+            saveTrackPreferences()
+            // The same index in another list is still another video.
+            currentIndex = -1
+        }
+        files = list
+        openAt(index)
+        restorePicture()
+    }
+
     function toggleHostFullScreen() {
         if (movingToWindow) return
         if (!normalOverlayParent)
@@ -1029,13 +1157,7 @@ Popup {
         // A live ShaderEffectSource can otherwise retain the old window's
         // render context and try to draw without a valid command buffer.
         movingToWindow = true
-        chapterPopup.close()
-        audioTrackPopup.close()
-        subtitleTrackPopup.close()
-        subtitleAiSubtitlePopup.close()
-        subtitleStylePopup.close()
-        subtitleStyleFontPicker.close()
-        subtitleStyleColorDialog.close()
+        closeChildPopups()
         Qt.callLater(function() {
             if (!viewer.visible) { viewer.movingToWindow = false; return }
             viewer.viewerFullScreen = !viewer.viewerFullScreen
@@ -1048,6 +1170,8 @@ Popup {
                 viewer.movingToWindow = false
                 if (viewer.viewerFullScreen)
                     viewerFullScreenWindow.requestActivate()
+                else if (viewer.presentation === "window")
+                    viewerWindow.requestActivate()
             })
         })
     }
@@ -1062,7 +1186,7 @@ Popup {
         prepareResumeForCurrent()
         open()
         revealControls()
-        forceActiveFocus()
+        if (!overWorkspace) forceActiveFocus()
         Qt.callLater(function() { player.play(); filmstrip.positionViewAtIndex(currentIndex, ListView.Center) })
     }
     function setIndex(index, autoplay) {
@@ -1093,6 +1217,7 @@ Popup {
         chapterPopup.close()
         revealControls()
     }
+    function toggleMute() { audioOutput.muted = !audioOutput.muted }
     function setVolume(value) { audioOutput.volume = Math.max(0, Math.min(1, value)) }
     function seekBy(deltaMs) { player.position = Math.max(0, Math.min(player.duration, player.position + deltaMs)) }
     function handleGlobalAction(action) {
@@ -1218,6 +1343,8 @@ Popup {
         property string iconName: ""
         property string toolTipText: ""
         property bool emphasized: false
+        // Next to the files a click must not take the keyboard from them.
+        focusPolicy: viewer.overWorkspace ? Qt.NoFocus : Qt.StrongFocus
         implicitWidth: 38
         implicitHeight: 38
         padding: 0
@@ -1230,8 +1357,8 @@ Popup {
         contentItem: Item {
             GViewerIcon {
                 anchors.centerIn: parent
-                width: 18
-                height: 18
+                width: control.implicitWidth < 34 ? 15 : 18
+                height: width
                 source: viewer.viewerIcon(control.iconName)
                 tintColor: videoTheme.viewerText
                 iconOpacity: control.enabled ? 0.96 : 0.42
@@ -1250,11 +1377,85 @@ Popup {
         GToolTip { colorTheme: videoTheme; text: control.toolTipText }
     }
 
+    component PresentationButtons: Row {
+        id: modes
+        property int buttonSize: 38
+        readonly property bool turkish: viewer.lang.language === "tr"
+        ViewerIconButton {
+            objectName: "videoFullModeButton"
+            visible: viewer.presentation !== "full"
+            implicitWidth: modes.buttonSize; implicitHeight: modes.buttonSize
+            iconName: "video-expand.svg"
+            toolTipText: modes.turkish ? "Tam görünüme dön" : "Return to the full view"
+            onClicked: viewer.setPresentation("full")
+        }
+        ViewerIconButton {
+            objectName: "videoSplitModeButton"
+            visible: viewer.presentation !== "split" && viewer.splitSlot !== null
+            implicitWidth: modes.buttonSize; implicitHeight: modes.buttonSize
+            iconName: "video-split.svg"
+            toolTipText: modes.turkish ? "Bölünmüş görünümde oynat" : "Play in split view"
+            onClicked: viewer.setPresentation("split")
+        }
+        ViewerIconButton {
+            objectName: "videoPipModeButton"
+            visible: viewer.presentation !== "pip"
+            implicitWidth: modes.buttonSize; implicitHeight: modes.buttonSize
+            iconName: "video-pip.svg"
+            toolTipText: modes.turkish ? "Resim içinde resim" : "Picture in picture"
+            onClicked: viewer.setPresentation("pip")
+        }
+        ViewerIconButton {
+            objectName: "videoWindowModeButton"
+            visible: viewer.presentation !== "window"
+            implicitWidth: modes.buttonSize; implicitHeight: modes.buttonSize
+            iconName: "video-window.svg"
+            toolTipText: modes.turkish ? "Ayrı pencerede aç" : "Open in separate window"
+            onClicked: viewer.setPresentation("window")
+        }
+        ViewerIconButton {
+            objectName: "videoMinimizeButton"
+            implicitWidth: modes.buttonSize; implicitHeight: modes.buttonSize
+            iconName: "music-minimize.svg"
+            toolTipText: modes.turkish ? "Simge durumuna küçült (video duraklar)" : "Minimize (pauses the video)"
+            onClicked: viewer.setPresentation("mini")
+        }
+    }
+
+    component PipResizeCorner: MouseArea {
+        id: corner
+        property int directionX: 1
+        property int directionY: 1
+        property point grab
+        property rect startRect
+        width: 16; height: 16
+        visible: viewer.placement === "pip"
+        hoverEnabled: true
+        preventStealing: true
+        cursorShape: directionX === directionY ? Qt.SizeFDiagCursor : Qt.SizeBDiagCursor
+        onPressed: function(mouse) {
+            grab = mapToItem(null, mouse.x, mouse.y)
+            startRect = Qt.rect(viewer.x, viewer.y, viewer.width, viewer.height)
+        }
+        onPositionChanged: function(mouse) {
+            viewer.revealControls()
+            if (!pressed) return
+            const at = mapToItem(null, mouse.x, mouse.y)
+            const grow = Math.max((at.x - grab.x) * directionX, (at.y - grab.y) * directionY * viewer.pipAspect)
+            const wanted = startRect.width + grow
+            viewer.resizePip(viewer.pipAspect >= 1 ? wanted : wanted / viewer.pipAspect)
+            // The opposite corner stays where it is.
+            viewer.movePip(directionX > 0 ? startRect.x : startRect.x + startRect.width - viewer.pipSize.width,
+                           directionY > 0 ? startRect.y : startRect.y + startRect.height - viewer.pipSize.height)
+        }
+    }
+
     component ViewerTextButton: GToolButton { colorTheme: videoTheme;
         id: textControl
         property string label: ""
         property string toolTipText: ""
         property bool emphasized: false
+        focusPolicy: viewer.overWorkspace ? Qt.NoFocus : Qt.StrongFocus
         implicitWidth: 44
         implicitHeight: 38
         padding: 0
@@ -1288,7 +1489,8 @@ Popup {
 
     ApplicationWindow {
         id: viewerFullScreenWindow
-        transientParent: viewer.normalOverlayParent ? viewer.normalOverlayParent.Window.window : null
+        transientParent: viewer.presentation === "window" ? viewerWindow
+                       : viewer.normalOverlayParent ? viewer.normalOverlayParent.Window.window : null
         visible: false
         color: videoTheme.viewerBackground
         title: viewer.lang.language === "tr" ? "Lurviko Video Oynatıcı" : "Lurviko Video Player"
@@ -1302,11 +1504,41 @@ Popup {
 
     }
 
-    background: Rectangle { color: videoTheme.viewerBackground }
+    // Independent window, like the detached music player: it has its own
+    // taskbar entry and stays where it is while the main window browses.
+    ApplicationWindow {
+        id: viewerWindow
+        objectName: "videoDetachedWindow"
+        transientParent: null
+        visible: viewer.visible && viewer.presentation === "window"
+        color: videoTheme.viewerBackground
+        title: viewer.currentTitle || (viewer.lang.language === "tr" ? "Video Oynatıcı" : "Video Player")
+        flags: Qt.Window
+        width: 960
+        height: 600
+        minimumWidth: 420
+        minimumHeight: 280
+        onClosing: function(close) {
+            close.accepted = false
+            viewer.close()
+        }
+    }
+
+    Settings {
+        id: pipSettings
+        category: "VideoPictureInPicture"
+        property real longSide: 420
+        property real positionX: 1
+        property real positionY: 1
+    }
+
+    background: Rectangle { visible: viewer.placement !== "mini"; color: videoTheme.viewerBackground }
 
     FrameRateMatchClient {
         player: viewer.frameMatchMediaPlayer
+        // Browsing at the film's 24 Hz would make the whole desktop stutter.
         active: viewer.playbackSessionOpen
+                && (viewer.placement === "full" || viewer.placement === "fullscreen")
         output: viewer.Window.window && viewer.Window.window.screen
                 ? viewer.Window.window.screen.name : ""
     }
@@ -1338,7 +1570,9 @@ Popup {
         }
         onTracksChanged: Qt.callLater(viewer.syncAudioSelection)
         audioOutput: AudioOutput { id: audioOutput; volume: 0.82 }
-        videoOutput: videoOutput
+        // Played on from the sidebar card while minimized: only the sound is
+        // needed, so do not decode pictures.
+        videoOutput: viewer.placement === "mini" ? null : videoOutput
         onMediaStatusChanged: {
             if (mediaStatus === MediaPlayer.LoadedMedia || mediaStatus === MediaPlayer.BufferedMedia) {
                 Qt.callLater(viewer.syncAudioSelection)
@@ -1373,6 +1607,8 @@ Popup {
                 viewer.pauseScreenVisible = false
                 pauseScreenTimer.restart()
             } else {
+                // Started from the sidebar card: the user's own choice counts.
+                viewer.pausedByMinimize = false
                 pauseScreenTimer.stop()
                 viewer.pauseScreenVisible = false
             }
@@ -1392,7 +1628,7 @@ Popup {
 
     Connections {
         target: VideoPlayerInputManager
-        enabled: viewer.visible
+        enabled: viewer.capturesKeyboard
         function onEscapePressed() { viewer.handleGlobalAction("escape") }
         function onTogglePlaybackPressed() { viewer.handleGlobalAction("toggle") }
         function onSeekBackwardPressed() { viewer.handleGlobalAction("left") }
@@ -1409,13 +1645,17 @@ Popup {
         // Popup emits opened again when its parent moves to another window.
         // Playback and the live AI stream already belong to this session.
         if (playbackSessionOpen) return
+        // One video at a time: a vault preview ends the browsing one.
+        const other = hostWindow ? hostWindow.activeVideoViewer : null
+        if (other && other !== viewer && typeof other.close === "function")
+            other.close()
         playbackSessionOpen = true
         refreshSubtitleAiExistingSources()
         prepareResumeForCurrent()
         refreshPauseMetadata()
         if (hostWindow) {
             if (hostWindow.mediaViewerConsumesF11 !== undefined)
-                hostWindow.mediaViewerConsumesF11 = true
+                hostWindow.mediaViewerConsumesF11 = capturesKeyboard
             if (hostWindow.activeVideoViewer !== undefined)
                 hostWindow.activeVideoViewer = viewer
         }
@@ -1424,7 +1664,15 @@ Popup {
         if (Object.keys(pendingTrackPreferences || {}).length)
             trackPreferenceRestoreTimer.restart()
     }
-    onAboutToShow: mediaReleased = false
+    onCapturesKeyboardChanged: {
+        if (playbackSessionOpen && hostWindow && hostWindow.mediaViewerConsumesF11 !== undefined)
+            hostWindow.mediaViewerConsumesF11 = capturesKeyboard
+    }
+    onAboutToShow: {
+        mediaReleased = false
+        if (!playbackSessionOpen)
+            browserFocusItem = hostWindow && hostWindow.activeFocusItem ? hostWindow.activeFocusItem : null
+    }
     onClosed: {
         subtitleAiOpenAfterSources = false
         chapterPopup.close()
@@ -1437,11 +1685,17 @@ Popup {
         player.stop()
         viewerFullScreen = false
         viewerFullScreenWindow.hide()
+        presentation = "full"
+        restorePresentation = "full"
+        pausedByMinimize = false
+        browserFocusItem = null
         audioTrackPopup.close()
         subtitleTrackPopup.close()
         subtitleAiSubtitlePopup.close()
         if (hostWindow) {
-            if (hostWindow.mediaViewerConsumesF11 !== undefined)
+            // Another viewer may already have taken over from this one.
+            if (hostWindow.mediaViewerConsumesF11 !== undefined
+                    && (!hostWindow.activeVideoViewer || hostWindow.activeVideoViewer === viewer))
                 hostWindow.mediaViewerConsumesF11 = false
             if (hostWindow.activeVideoViewer === viewer)
                 hostWindow.activeVideoViewer = null
@@ -1504,6 +1758,7 @@ Popup {
         interval: 1800
         onTriggered: {
             if (topHover.hovered || bottomHover.hovered || stripHover.hovered || infoHover.hovered
+                    || modeHover.hovered || compactTopHover.hovered || compactBottomHover.hovered
                     || chapterPopup.visible || audioTrackPopup.visible || subtitleTrackPopup.visible) { restart(); return }
             viewer.controlsSettling = true
             viewer.controlsVisible = false
@@ -1587,6 +1842,7 @@ Popup {
 
     Item {
         anchors.fill: parent
+        visible: viewer.placement !== "mini"
 
         Item {
             id: videoScene
@@ -1628,6 +1884,7 @@ Popup {
                         viewer.firstVideoFrameReady = true
                         viewer.displayVideoWidth = size.width
                         viewer.displayVideoHeight = size.height
+                        viewer.pipAspect = Math.max(0.45, Math.min(2.6, size.width / size.height))
                     }
                 }
                 function onSubtitleTextChanged(text) {
@@ -1676,6 +1933,11 @@ Popup {
                 // kept at native size instead of filling the whole viewer.
                 readonly property real restingBottomMargin: Math.max(18, parent.height * 0.045)
                 readonly property real controlsSafeBottomMargin: {
+                    if (viewer.compactChrome) {
+                        const below = (videoScene.height - videoViewport.height) / 2
+                        return !viewer.controlsVisible ? restingBottomMargin
+                             : Math.max(restingBottomMargin, compactBottom.height + 6 - below)
+                    }
                     if (!viewer.controlsVisible || viewer.controlsOpacity < 0.5 || !bottomPanel.visible)
                         return restingBottomMargin
                     // Explicitly touch geometry properties so this binding is
@@ -1693,6 +1955,10 @@ Popup {
                 anchors.bottomMargin: animatedBottomMargin
                 height: subtitleText.implicitHeight
                 z: 5
+                // The chosen size fits the full view; a small picture gets a
+                // proportionally smaller text instead of a covered frame.
+                readonly property real sizeScale: viewer.compactChrome
+                    ? Math.max(0.34, Math.min(1, videoViewport.height / 620)) : 1
 
                 readonly property bool liveJobActive: viewer.subtitleAiJobPath.length > 0
                     && viewer.currentLocalPath() === viewer.subtitleAiJobPath
@@ -1713,6 +1979,9 @@ Popup {
                                                       : liveJobActive && (subtitleAiManager.busy || subtitleAiManager.liveTranslationActive)
                                                       ? liveText : (liveText.length > 0 ? liveText : selectedFileText)
                 readonly property string semanticKind: viewer.subtitleSemanticKind(displayText)
+                readonly property int fontSize: Math.max(9, Math.round(sizeScale
+                    * (semanticKind === "forced" ? subtitleStyleManager.forcedFontSize
+                       : semanticKind === "sdh" ? subtitleStyleManager.sdhFontSize : subtitleStyleManager.subtitleFontSize)))
                 visible: displayText.length > 0 && (liveText.length > 0 || selectedFileText.length > 0)
 
                 GText {
@@ -1722,8 +1991,7 @@ Popup {
                     textFormat: Text.StyledText
                     baseFontFamily: subtitleOverlay.semanticKind === "forced" ? subtitleStyleManager.forcedFontFamily
                                  : (subtitleOverlay.semanticKind === "sdh" ? subtitleStyleManager.sdhFontFamily : subtitleStyleManager.subtitleFontFamily)
-                    basePixelSize: subtitleOverlay.semanticKind === "forced" ? subtitleStyleManager.forcedFontSize
-                                    : (subtitleOverlay.semanticKind === "sdh" ? subtitleStyleManager.sdhFontSize : subtitleStyleManager.subtitleFontSize)
+                    basePixelSize: subtitleOverlay.fontSize
                     baseFontWeight: Font.Medium
                     wrapMode: Text.NoWrap
                 }
@@ -1756,8 +2024,7 @@ Popup {
                            : (subtitleOverlay.semanticKind === "sdh" ? subtitleStyleManager.sdhColor : subtitleStyleManager.subtitleColor)
                     font.family: subtitleOverlay.semanticKind === "forced" ? subtitleStyleManager.forcedFontFamily
                                  : (subtitleOverlay.semanticKind === "sdh" ? subtitleStyleManager.sdhFontFamily : subtitleStyleManager.subtitleFontFamily)
-                    font.pixelSize: subtitleOverlay.semanticKind === "forced" ? subtitleStyleManager.forcedFontSize
-                                    : (subtitleOverlay.semanticKind === "sdh" ? subtitleStyleManager.sdhFontSize : subtitleStyleManager.subtitleFontSize)
+                    font.pixelSize: subtitleOverlay.fontSize
                     font.weight: Font.Medium
                     shadowMode: viewer.subtitleShadowModeFor(subtitleOverlay.semanticKind)
                     wrapMode: Text.Wrap
@@ -1780,7 +2047,7 @@ Popup {
             id: pauseScreen
             anchors.fill: parent
             z: 20
-            visible: viewer.pauseScreenVisible && viewer.paused && player.error === MediaPlayer.NoError
+            visible: viewer.pauseScreenVisible && viewer.paused && !viewer.compactChrome && player.error === MediaPlayer.NoError
             opacity: visible ? 1.0 : 0.0
 
             // The paused video frame remains fully visible. These masks only
@@ -1969,12 +2236,227 @@ Popup {
             }
         }
 
+        // Picture in picture, and a narrow split or window: only what fits.
+        Item {
+            id: compactLayer
+            objectName: "videoCompactControls"
+            anchors.fill: parent
+            visible: viewer.compactChrome
+            readonly property bool roomForTracks: viewer.placement !== "pip" && width >= 340
+
+            // Watches the picture as a whole. The drag area below also "loses"
+            // the pointer to the bars, and hiding them then made them blink.
+            HoverHandler {
+                onHoveredChanged: {
+                    if (hovered) viewer.revealControls()
+                    else if (viewer.placement === "pip" && !pipDragArea.pressed) viewer.controlsVisible = false
+                }
+            }
+
+            MouseArea {
+                id: pipDragArea
+                objectName: "videoPipDragArea"
+                anchors.fill: parent
+                visible: viewer.placement === "pip"
+                hoverEnabled: true
+                preventStealing: true
+                property point grab
+                property point start
+                property bool dragging: false
+                cursorShape: dragging ? Qt.ClosedHandCursor : Qt.ArrowCursor
+                onPressed: function(mouse) {
+                    grab = mapToItem(null, mouse.x, mouse.y)
+                    start = Qt.point(viewer.x, viewer.y)
+                    dragging = false
+                }
+                onPositionChanged: function(mouse) {
+                    viewer.revealControls()
+                    if (!pressed) return
+                    const at = mapToItem(null, mouse.x, mouse.y)
+                    if (!dragging && Math.abs(at.x - grab.x) + Math.abs(at.y - grab.y) < 8) return
+                    dragging = true
+                    viewer.movePip(start.x + at.x - grab.x, start.y + at.y - grab.y)
+                }
+                onClicked: { if (!dragging) viewer.togglePlayback(); dragging = false }
+                // The first click of the pair already toggled playback.
+                onDoubleClicked: { viewer.togglePlayback(); viewer.setPresentation("full") }
+                onWheel: function(wheel) { viewer.setVolume(viewer.volume + (wheel.angleDelta.y > 0 ? 0.05 : -0.05)) }
+            }
+
+            Rectangle {
+                anchors.centerIn: parent
+                visible: viewer.paused && player.error === MediaPlayer.NoError
+                width: 46; height: 46; radius: 23
+                color: "#A0080B11"
+                GViewerIcon {
+                    anchors.centerIn: parent
+                    anchors.horizontalCenterOffset: 2
+                    width: 20; height: 20
+                    source: AppTheme.icon("viewer-play.svg", "white")
+                    tintColor: "white"
+                }
+            }
+
+            Rectangle {
+                id: compactTop
+                anchors.left: parent.left
+                anchors.right: parent.right
+                height: 44
+                opacity: viewer.controlsOpacity
+                visible: opacity > 0.01
+                Behavior on opacity { NumberAnimation { duration: 150 } }
+                gradient: Gradient {
+                    GradientStop { position: 0; color: "#D8080B11" }
+                    GradientStop { position: 1; color: "#00080B11" }
+                }
+                HoverHandler { id: compactTopHover; onHoveredChanged: if (hovered) viewer.revealControls() }
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 8
+                    anchors.bottomMargin: 6
+                    spacing: 3
+                    GText {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        text: viewer.currentTitle
+                        baseColor: "#F7FAFF"
+                        basePixelSize: 11
+                        baseFontWeight: Font.DemiBold
+                        elide: Text.ElideMiddle
+                    }
+                    PresentationButtons { visible: viewer.browseAlong; buttonSize: 27; spacing: 3 }
+                    ViewerIconButton {
+                        objectName: "videoCompactCloseButton"
+                        implicitWidth: 27; implicitHeight: 27
+                        iconName: "close-ui.svg"
+                        toolTipText: viewer.lang.language === "tr" ? "Videoyu kapat" : "Close video"
+                        onClicked: viewer.close()
+                    }
+                }
+            }
+
+            Rectangle {
+                id: compactBottom
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: 64
+                opacity: viewer.controlsOpacity
+                visible: opacity > 0.01
+                Behavior on opacity { NumberAnimation { duration: 150 } }
+                gradient: Gradient {
+                    GradientStop { position: 0; color: "#00080B11" }
+                    GradientStop { position: 1; color: "#E6080B11" }
+                }
+                HoverHandler { id: compactBottomHover; onHoveredChanged: if (hovered) viewer.revealControls() }
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 12
+                    anchors.rightMargin: 12
+                    anchors.bottomMargin: 6
+                    spacing: 0
+                    GSlider { colorTheme: videoTheme;
+                        id: compactSeek
+                        objectName: "videoCompactSeekSlider"
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: 18
+                        focusPolicy: Qt.NoFocus
+                        from: 0
+                        to: Math.max(1, player.duration)
+                        onPressedChanged: { viewer.revealControls(); if (!pressed) player.position = value }
+                        onMoved: viewer.revealControls()
+                        Binding { target: compactSeek; property: "value"; value: player.position; when: !compactSeek.pressed }
+                        background: Rectangle {
+                            x: compactSeek.leftPadding
+                            y: compactSeek.topPadding + compactSeek.availableHeight / 2 - height / 2
+                            width: compactSeek.availableWidth
+                            height: 3
+                            radius: 2
+                            color: "#55FFFFFF"
+                            Rectangle { width: compactSeek.visualPosition * parent.width; height: parent.height; radius: 2; color: videoTheme.accent }
+                        }
+                        handle: Rectangle {
+                            x: compactSeek.leftPadding + compactSeek.visualPosition * (compactSeek.availableWidth - width)
+                            y: compactSeek.topPadding + compactSeek.availableHeight / 2 - height / 2
+                            width: 10; height: 10; radius: 5
+                            color: "#F7FAFF"
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+                        GText {
+                            visible: compactLayer.width >= 280
+                            text: viewer.formatTime(player.position) + " / " + viewer.formatTime(player.duration)
+                            baseColor: "#C7FFFFFF"
+                            basePixelSize: 9
+                        }
+                        Item { Layout.fillWidth: true }
+                        ViewerIconButton { implicitWidth: 30; implicitHeight: 28; iconName: "viewer-rewind.svg"; toolTipText: viewer.lang.language === "tr" ? "10 sn geri" : "Back 10 sec"; onClicked: viewer.seekBy(-10000) }
+                        ViewerIconButton { objectName: "videoCompactPlayButton"; implicitWidth: 34; implicitHeight: 28; emphasized: true; iconName: viewer.playing ? "viewer-pause.svg" : "viewer-play.svg"; toolTipText: viewer.lang.language === "tr" ? "Oynat / duraklat" : "Play / pause"; onClicked: viewer.togglePlayback() }
+                        ViewerIconButton { implicitWidth: 30; implicitHeight: 28; iconName: "viewer-forward.svg"; toolTipText: viewer.lang.language === "tr" ? "10 sn ileri" : "Forward 10 sec"; onClicked: viewer.seekBy(10000) }
+                        Item { Layout.fillWidth: true }
+                        ViewerTextButton {
+                            visible: compactLayer.roomForTracks && player.audioTracks.length > 1
+                            implicitWidth: 42; implicitHeight: 28
+                            label: viewer.lang.language === "tr" ? "SES" : "AUDIO"
+                            toolTipText: viewer.lang.language === "tr" ? "Ses parçası" : "Audio track"
+                            onClicked: { subtitleTrackPopup.close(); audioTrackPopup.open() }
+                        }
+                        ViewerTextButton {
+                            visible: compactLayer.roomForTracks
+                            implicitWidth: 34; implicitHeight: 28
+                            label: "CC"
+                            enabled: viewer.currentLocalPath().length > 0 || viewer.embeddedSubtitleCount > 0
+                            emphasized: viewer.selectedSubtitleSource !== null
+                            toolTipText: viewer.lang.language === "tr" ? "Altyazı seçenekleri" : "Subtitle options"
+                            onClicked: { audioTrackPopup.close(); subtitleTrackPopup.open() }
+                        }
+                        ViewerIconButton { implicitWidth: 30; implicitHeight: 28; iconName: audioOutput.muted || audioOutput.volume <= 0.001 ? "viewer-volume-muted.svg" : "viewer-volume.svg"; toolTipText: viewer.lang.language === "tr" ? "Sesi aç/kapat" : "Mute / unmute"; onClicked: audioOutput.muted = !audioOutput.muted }
+                        ViewerIconButton { visible: compactLayer.width >= 280; implicitWidth: 30; implicitHeight: 28; iconName: "viewer-fullscreen.svg"; toolTipText: viewer.lang.language === "tr" ? "Tam ekran" : "Full screen"; onClicked: viewer.toggleHostFullScreen() }
+                    }
+                }
+            }
+
+            PipResizeCorner { objectName: "videoPipResizeTopLeft"; directionX: -1; directionY: -1; anchors.left: parent.left; anchors.top: parent.top }
+            PipResizeCorner { directionX: 1; directionY: -1; anchors.right: parent.right; anchors.top: parent.top }
+            PipResizeCorner { directionX: -1; directionY: 1; anchors.left: parent.left; anchors.bottom: parent.bottom }
+            PipResizeCorner { directionX: 1; directionY: 1; anchors.right: parent.right; anchors.bottom: parent.bottom }
+
+            Rectangle {
+                anchors.fill: parent
+                visible: viewer.placement === "pip"
+                color: "transparent"
+                border.width: 1
+                border.color: videoTheme.viewerGlassBorder
+            }
+        }
+
         Item {
             id: controlsLayer
             anchors.fill: parent
             opacity: viewer.controlsOpacity
-            visible: opacity > 0.01
+            visible: opacity > 0.01 && !viewer.compactChrome
             Behavior on opacity { NumberAnimation { duration: 150 } }
+
+            // Ways to keep watching while browsing, top right like the music player.
+            GGlassPanel { nativeBlurEnabled: false;
+                objectName: "videoPresentationPanel"
+                visible: viewer.browseAlong
+                sourceItem: videoScene
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.topMargin: 18
+                anchors.rightMargin: 18
+                height: Math.max(52, modeButtons.implicitHeight + 12)
+                width: modeButtons.implicitWidth + 18
+                radius: 12
+                tintColor: videoTheme.viewerGlass
+                borderColor: videoTheme.viewerGlassBorder
+                HoverHandler { id: modeHover; onHoveredChanged: if (hovered) viewer.revealControls() }
+                PresentationButtons { id: modeButtons; anchors.centerIn: parent; spacing: 6 }
+            }
 
             GGlassPanel { nativeBlurEnabled: false;
                 id: infoCard
@@ -2038,7 +2520,7 @@ Popup {
                                      : (viewer.nativeVideoScale ? "Fit to window" : "Native size (1:1)")
                         onClicked: viewer.nativeVideoScale = !viewer.nativeVideoScale
                     }
-                    ViewerIconButton { visible: viewer.currentItem && String(viewer.currentItem.parentPath || "").length > 0; iconName: "viewer-folder.svg"; toolTipText: viewer.lang.language === "tr" ? "Konumu aç" : "Open location"; onClicked: if (viewer.currentItem) { const p = viewer.currentItem.parentPath; viewer.close(); viewer.browseRequested(p) } }
+                    ViewerIconButton { objectName: "videoOpenLocationButton"; visible: viewer.currentItem && String(viewer.currentItem.parentPath || "").length > 0; iconName: "viewer-folder.svg"; toolTipText: viewer.lang.language === "tr" ? "Konumu aç" : "Open location"; onClicked: if (viewer.currentItem) { const p = viewer.currentItem.parentPath; if (viewer.browseAlong) { if (!viewer.overWorkspace && viewer.placement !== "window") viewer.setPresentation("pip") } else viewer.close(); viewer.browseRequested(p) } }
                     ViewerIconButton { iconName: "viewer-external.svg"; toolTipText: viewer.lang.language === "tr" ? "Harici aç" : "Open externally"; onClicked: if (viewer.currentItem) videoOpenWith.openDefault(viewer.currentItem.url, "") }
                     ViewerIconButton { iconName: viewer.hostFullScreen ? "viewer-fullscreen-exit.svg" : "viewer-fullscreen.svg"; toolTipText: viewer.lang.language === "tr" ? "Tam ekran (F11)" : "Full screen (F11)"; emphasized: viewer.hostFullScreen; onClicked: viewer.toggleHostFullScreen() }
                 }

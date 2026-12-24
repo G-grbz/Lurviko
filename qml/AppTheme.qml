@@ -824,7 +824,8 @@ QtObject {
             "viewer-fullscreen.svg", "viewer-fullscreen-exit.svg", "viewer-volume.svg", "viewer-volume-muted.svg",
             "viewer-zoom-in.svg", "viewer-zoom-out.svg",
             "terminal-tab-add.svg", "terminal-split-right.svg", "terminal-split-down.svg", "terminal-external.svg",
-            "terminal-sync.svg"]
+            "terminal-sync.svg",
+            "video-pip.svg", "video-split.svg", "video-window.svg", "video-expand.svg", "video-mini.svg"]
         if (monochrome.indexOf(raw) !== -1)
             return "image://bundledicon/" + raw + "|" + encodeURIComponent(String(foreground === undefined ? text : foreground))
         if (/^(?:folder|(?:blue|green|orange|pink|purple|red|turquoise|yellow)-(?:folder|documents|download|music|picture|video))\.svg$/.test(raw))

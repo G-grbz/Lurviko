@@ -52,12 +52,14 @@ QSet<QString> directorySizeMountBoundaries()
 
 namespace {
 constexpr auto columns
-    = "id,parent,name,kind,bytes,files,folders,unknowns,known,device,inode,mtime,ctime,verified,scope";
+    = "id,parent,name,kind,bytes,files,folders,unknowns,known,device,inode,mtime,ctime,verified,scope,own,links";
 struct Totals {
     qint64 bytes = 0, files = 0, folders = 0, unknowns = 0;
+    // Names below this entry that belong to a file with more than one name.
+    qint64 links = 0;
     Totals operator-(const Totals& v) const
     {
-        return { bytes - v.bytes, files - v.files, folders - v.folders, unknowns - v.unknowns };
+        return { bytes - v.bytes, files - v.files, folders - v.folders, unknowns - v.unknowns, links - v.links };
     }
 };
 struct Node {
@@ -70,6 +72,7 @@ struct Node {
     qint64 modified = 0, changed = 0;
     QString verified;
     int scope = 0; // 1: independent mounted volume; 2: excluded virtual filesystem.
+    qint64 own = 0; // A directory's own blocks; part of its bytes.
     Totals contribution(bool toParent = true) const
     {
         if (toParent && scope)
@@ -81,6 +84,7 @@ struct Node {
     }
 };
 qint64 stamp(const timespec& v) { return qint64(v.tv_sec) * 1000000000 + v.tv_nsec; }
+qint64 blocks(const struct stat& v) { return qint64(v.st_blocks) * 512; }
 qint64 wallTime()
 {
     timespec v { };
@@ -120,9 +124,12 @@ public:
             if (!policy.next() || policy.value(0).toInt() < 2)
                 fail("Directory-size cache upgrade is in progress.");
             mountBoundaries = directorySizeMountBoundaries();
+            this->readOnly = true;
             return;
         }
         QFile::setPermissions(work.databasePath, QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        for (const auto& file : work.obsoleteFiles)
+            QFile::remove(file);
         // Independent readers must be able to restore cached child totals
         // while the serial writer is verifying a large parent tree.
         sql("PRAGMA journal_mode=WAL");
@@ -142,31 +149,60 @@ public:
             "bytes INTEGER NOT NULL DEFAULT 0,files INTEGER NOT NULL DEFAULT 0,folders INTEGER NOT NULL "
             "DEFAULT 0,"
             "unknowns INTEGER NOT NULL DEFAULT 0,known INTEGER NOT NULL DEFAULT 0,device TEXT,inode TEXT,"
-            "mtime INTEGER,ctime INTEGER,seen TEXT,verified TEXT,scope INTEGER NOT NULL DEFAULT 0,UNIQUE(parent,name))");
+            "mtime INTEGER,ctime INTEGER,seen TEXT,verified TEXT,scope INTEGER NOT NULL DEFAULT 0,"
+            "own INTEGER NOT NULL DEFAULT 0,links INTEGER NOT NULL DEFAULT 0,UNIQUE(parent,name))");
         ensureColumn("entries", "scope", "INTEGER NOT NULL DEFAULT 0");
         sql("CREATE INDEX IF NOT EXISTS entry_parent ON entries(parent)");
-        sql("CREATE INDEX IF NOT EXISTS entry_identity ON entries(device,inode) WHERE kind=2");
+        // "links" lets a new name find the other names of its file that were
+        // recorded while the file still had one, without reading every name
+        // of a file that has thousands.
+        sql("CREATE INDEX IF NOT EXISTS entry_identity ON entries(device,inode,links) WHERE kind=2");
         sql("CREATE INDEX IF NOT EXISTS directory_parent ON entries(parent,id) WHERE kind=1");
-        sql("CREATE TABLE IF NOT EXISTS roots(path TEXT PRIMARY KEY,node INTEGER,mount TEXT,watch_session TEXT,needs_verify INTEGER NOT NULL DEFAULT 0)");
+        // Everything shared() reads, for the few names that belong to a file
+        // with several: it never touches the table itself.
+        sql("CREATE INDEX IF NOT EXISTS link_parent ON entries(parent,device,inode,bytes,scope) "
+            "WHERE kind=2 AND links>0");
+        sql("CREATE TABLE IF NOT EXISTS roots(path TEXT PRIMARY KEY,node INTEGER,mount TEXT,watch_session TEXT,"
+            "needs_verify INTEGER NOT NULL DEFAULT 0,shared INTEGER NOT NULL DEFAULT 0,shared_key TEXT)");
         ensureColumn("roots", "watch_session", "TEXT");
         ensureColumn("roots", "needs_verify", "INTEGER NOT NULL DEFAULT 0");
         sql("CREATE TABLE IF NOT EXISTS cache_info(key TEXT PRIMARY KEY,value TEXT)");
         sql("CREATE TABLE IF NOT EXISTS dirty_paths(path TEXT PRIMARY KEY)");
+        // shared() keeps its answer for a tree until a name of a file with
+        // several names is added, removed or changed anywhere, or a folder
+        // holding such names moves. Removals and changes are counted by the
+        // database itself, so no way of writing a record can leave a kept
+        // answer stale; plain files (nearly all) and folder totals do not
+        // count. New names are counted by countLinkedName(): a trigger on
+        // INSERT would run for every one of millions of plain files.
+        sql("INSERT OR IGNORE INTO cache_info(key,value) VALUES('linked-names','0')");
+        const QString counted = QStringLiteral(" BEGIN UPDATE cache_info SET value=value+1 WHERE key='linked-names'; END");
+        sql("CREATE TRIGGER IF NOT EXISTS linked_name_removed AFTER DELETE ON entries WHEN OLD.links>0" + counted);
+        sql("CREATE TRIGGER IF NOT EXISTS linked_name_changed AFTER UPDATE OF parent,kind,bytes,device,inode,scope,links "
+            "ON entries WHEN (OLD.kind=2 OR NEW.kind=2) AND (OLD.links>0 OR NEW.links>0) AND (OLD.bytes<>NEW.bytes "
+            "OR OLD.links<>NEW.links OR OLD.kind<>NEW.kind OR OLD.scope<>NEW.scope OR OLD.parent IS NOT NEW.parent "
+            "OR OLD.device IS NOT NEW.device OR OLD.inode IS NOT NEW.inode)" + counted);
+        sql("CREATE TRIGGER IF NOT EXISTS linked_folder_moved AFTER UPDATE OF parent,scope ON entries "
+            "WHEN OLD.kind=1 AND OLD.links>0 AND (OLD.scope<>NEW.scope OR OLD.parent IS NOT NEW.parent)" + counted);
         sql("INSERT OR IGNORE INTO entries(id,parent,name,kind,unknowns) VALUES(1,NULL,'',1,1)");
         if (!db.transaction())
             fail(db.lastError().text());
         byId = prepared(QString("SELECT %1 FROM entries WHERE id=?").arg(columns));
         byName = prepared(QString("SELECT %1 FROM entries WHERE parent=? AND name=?").arg(columns));
         insert = prepared(
-            "INSERT INTO entries(parent,name,kind,bytes,files,unknowns,known,device,inode,mtime,ctime,seen,scope) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+            "INSERT INTO entries(parent,name,kind,bytes,files,unknowns,known,device,inode,mtime,ctime,seen,scope,own,links) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         update = prepared("UPDATE entries SET device=?,inode=?,mtime=?,ctime=?,seen=?,scope=? WHERE id=?");
         childTotals = prepared(
             "SELECT COALESCE(SUM(CASE WHEN scope=0 THEN bytes ELSE 0 END),0),"
             "COALESCE(SUM(CASE WHEN scope=0 THEN files ELSE 0 END),0),"
             "COALESCE(SUM(CASE WHEN scope=0 THEN folders+CASE WHEN kind=1 THEN 1 ELSE 0 END ELSE 0 END),0),"
-            "COALESCE(SUM(CASE WHEN scope=0 THEN unknowns ELSE 0 END),0) FROM entries WHERE parent=?");
-        saveTotals = prepared("UPDATE entries SET bytes=?,files=?,folders=?,unknowns=?,known=?,verified=? WHERE id=?");
+            "COALESCE(SUM(CASE WHEN scope=0 THEN unknowns ELSE 0 END),0),"
+            "COALESCE(SUM(CASE WHEN scope=0 THEN links ELSE 0 END),0) FROM entries WHERE parent=?");
+        // A directory occupies blocks of its own on top of what it contains.
+        saveTotals = prepared(
+            "UPDATE entries SET bytes=?+own,files=?,folders=?,unknowns=?,links=?,known=?,verified=? WHERE id=?");
+        unflaggedNames = prepared("SELECT id,parent,scope FROM entries WHERE kind=2 AND device=? AND inode=? AND links=0");
         anyChild = prepared("SELECT 1 FROM entries WHERE parent=? LIMIT 1");
         childBatch = prepared(
             QString("SELECT %1 FROM entries WHERE parent=? AND id>? ORDER BY id LIMIT 64").arg(columns));
@@ -174,7 +210,7 @@ public:
         // partial index directory_parent(parent,id) WHERE kind=1: a directory
         // holding 100,000 files costs no more than an empty one.
         directoryBatch = prepared(QStringLiteral(
-            "SELECT id,parent,name,folders,known,device,inode,mtime,ctime,scope FROM entries "
+            "SELECT id,parent,name,folders,known,device,inode,mtime,ctime,scope,own FROM entries "
             "WHERE kind=1 AND parent IN (") + QStringList(kDirectoryBatch, QStringLiteral("?")).join(',')
             + QLatin1Char(')'));
         {
@@ -260,7 +296,9 @@ public:
         update = QSqlQuery();
         childTotals = QSqlQuery(); saveTotals = QSqlQuery(); anyChild = QSqlQuery();
         childBatch = QSqlQuery(); directoryBatch = QSqlQuery();
+        unflaggedNames = QSqlQuery(); sharedBytes = QSqlQuery(); sharedReady = false;
         bulkInserts.clear();
+        linkedBulkInserts.clear();
         if (db.isOpen()) {
             db.rollback();
             db.close();
@@ -316,6 +354,8 @@ public:
         n.changed = q.value(12).toLongLong();
         n.verified = q.value(13).toString();
         n.scope = q.value(14).toInt();
+        n.own = q.value(15).toLongLong();
+        n.totals.links = q.value(16).toLongLong();
         return n;
     }
     Node node(qint64 id)
@@ -448,13 +488,13 @@ public:
     }
     void propagate(qint64 id, const Totals& delta)
     {
-        if (!delta.bytes && !delta.files && !delta.folders && !delta.unknowns)
+        if (!delta.bytes && !delta.files && !delta.folders && !delta.unknowns && !delta.links)
             return;
         while (id) {
             const Node n = node(id);
-            sql("UPDATE entries SET bytes=bytes+?,files=files+?,folders=folders+?,unknowns=unknowns+? WHERE "
-                "id=?",
-                { delta.bytes, delta.files, delta.folders, delta.unknowns, id });
+            sql("UPDATE entries SET bytes=bytes+?,files=files+?,folders=folders+?,unknowns=unknowns+?,"
+                "links=links+? WHERE id=?",
+                { delta.bytes, delta.files, delta.folders, delta.unknowns, delta.links, id });
             if (n.scope)
                 break;
             id = n.parent;
@@ -466,6 +506,57 @@ public:
             "e.parent=g.id) "
             "DELETE FROM entries WHERE id IN (SELECT id FROM gone)",
             { id });
+    }
+    // Whether "0 blocks" can be believed for files on this device; asked of
+    // the filesystem once per device (fd, or path when there is none).
+    void filesystemOf(dev_t dev, int fd, const QString& path = { })
+    {
+        if (deviceKnown && dev == lastDevice)
+            return;
+        auto found = reportsBlocks.find(dev);
+        if (found == reportsBlocks.end()) {
+            struct statfs fs { };
+            const bool ok = fd >= 0 ? ::fstatfs(fd, &fs) == 0
+                                    : ::statfs(QFile::encodeName(path).constData(), &fs) == 0;
+            found = reportsBlocks.emplace(dev, !ok || directorySizeReportsBlocks(long(fs.f_type))).first;
+        }
+        deviceKnown = true;
+        lastDevice = dev;
+        trustZeroBlocks = found->second;
+    }
+    // Bytes on disk of an entry that is not a directory.
+    qint64 disk(const struct stat& info) const { return directorySizeDiskBytes(info, trustZeroBlocks); }
+    // The running figure shown while a tree is scanned is a lower bound. A
+    // file with several names adds an equal share per name, so the figure
+    // never passes the final total however many of those names turn up.
+    qint64 progressBytes(const struct stat& info) const
+    {
+        return disk(info) / (info.st_nlink > 1 ? qint64(info.st_nlink) : 1);
+    }
+    // A file with several names occupies its blocks once however many of
+    // them a tree holds. Such names are marked so that shared() finds them.
+    static bool severalNames(const struct stat& info, qint64 bytes)
+    {
+        return S_ISREG(info.st_mode) && info.st_nlink > 1 && bytes > 0;
+    }
+    // A name recorded while its file had no other is marked when another
+    // name of the same file turns up: nothing else would look at it again
+    // (its own directory did not change).
+    void markOtherNames(const QString& device, const QString& inode, qint64 except)
+    {
+        exec(unflaggedNames, { device, inode });
+        struct Name { qint64 id, parent; int scope; };
+        std::vector<Name> names;
+        while (unflaggedNames.next())
+            if (unflaggedNames.value(0).toLongLong() != except)
+                names.push_back({ unflaggedNames.value(0).toLongLong(), unflaggedNames.value(1).toLongLong(),
+                    unflaggedNames.value(2).toInt() });
+        unflaggedNames.finish();
+        for (const auto& name : names) {
+            sql("UPDATE entries SET links=1 WHERE id=?", { name.id });
+            if (!name.scope)
+                propagate(name.parent, { 0, 0, 0, 0, 1 });
+        }
     }
     Node upsert(qint64 parent, const QString& name, const struct stat& info, bool seen = true,
         const Node* existing = nullptr, int scope = -1)
@@ -479,11 +570,18 @@ public:
             erase(old.id);
             old = { };
         }
+        // A directory starts with its own blocks; its contents are added by
+        // recompute(). Anything else occupies exactly its blocks.
+        const qint64 own = kind == 1 ? blocks(info) : 0;
+        const qint64 bytes = kind == 1 ? own : disk(info);
+        const bool shared = kind == 2 && severalNames(info, bytes);
         if (!old.id) {
+            if (shared)
+                countLinkedName();
             exec(insert,
-                { parent, name, kind, kind == 2 ? qint64(directorySizeFileBytes(info)) : 0, kind == 2 ? 1 : 0,
+                { parent, name, kind, bytes, kind == 2 ? 1 : 0,
                     kind == 1 ? 1 : 0, kind != 1, device(info), inode(info), stamp(info.st_mtim),
-                    stamp(info.st_ctim), seen ? epoch : QString(), scope });
+                    stamp(info.st_ctim), seen ? epoch : QString(), scope, own, shared ? 1 : 0 });
             Node n;
             n.id = insert.lastInsertId().toLongLong();
             insert.finish();
@@ -491,53 +589,100 @@ public:
             n.name = name;
             n.kind = kind;
             n.scope = scope;
-            n.totals = { kind == 2 ? qint64(directorySizeFileBytes(info)) : 0, kind == 2 ? 1 : 0, 0, kind == 1 ? 1 : 0 };
+            n.totals = { bytes, kind == 2 ? 1 : 0, 0, kind == 1 ? 1 : 0, shared ? 1 : 0 };
             n.known = kind != 1;
             n.device = device(info);
             n.inode = inode(info);
             n.modified = stamp(info.st_mtim);
             n.changed = stamp(info.st_ctim);
+            n.own = own;
+            if (shared)
+                markOtherNames(n.device, n.inode, n.id);
             return n;
         }
         exec(update,
             { device(info), inode(info), stamp(info.st_mtim), stamp(info.st_ctim), seen ? epoch : QString(), scope,
                 old.id });
         update.finish();
-        if (kind == 2 && old.totals.bytes != directorySizeFileBytes(info))
-            sql("UPDATE entries SET bytes=? WHERE id=?", { qint64(directorySizeFileBytes(info)), old.id });
         old.device = device(info);
         old.scope = scope;
         old.inode = inode(info);
         old.modified = stamp(info.st_mtim);
         old.changed = stamp(info.st_ctim);
-        if (kind == 2)
-            old.totals.bytes = directorySizeFileBytes(info);
+        if (kind == 1) {
+            if (old.own != own) {
+                sql("UPDATE entries SET own=?,bytes=bytes+? WHERE id=?", { own, own - old.own, old.id });
+                old.totals.bytes += own - old.own;
+                old.own = own;
+            }
+            return old;
+        }
+        const qint64 flag = shared ? 1 : 0;
+        if (old.totals.bytes != bytes || old.totals.links != flag) {
+            sql("UPDATE entries SET bytes=?,links=? WHERE id=?", { bytes, flag, old.id });
+            const bool newlyShared = shared && !old.totals.links;
+            old.totals.bytes = bytes;
+            old.totals.links = flag;
+            if (newlyShared)
+                markOtherNames(old.device, old.inode, old.id);
+        }
         return old;
     }
     void insertLeaf(qint64 parent, const QString& name, const struct stat& info, int scope)
     {
         const bool regular = S_ISREG(info.st_mode);
-        pendingLeaves.append(QVariantList{parent, name, regular ? 2 : 0,
-            regular ? qint64(directorySizeFileBytes(info)) : 0, regular ? 1 : 0, 0, true,
+        const qint64 bytes = disk(info);
+        const bool shared = severalNames(info, bytes);
+        // Names of files with several names are the exception: they go in a
+        // list of their own, so that the ordinary row binds nothing for them.
+        (shared ? pendingLinkedLeaves : pendingLeaves).append(QVariantList{parent, name, regular ? 2 : 0,
+            bytes, regular ? 1 : 0, 0, true,
             device(info), inode(info), stamp(info.st_mtim), stamp(info.st_ctim), epoch, scope});
-        if (pendingLeaves.size() == 64 * 13) flushLeaves();
+        // One look per file is enough while listing: the names met from here
+        // on are marked as they are recorded. (A build tree or a package
+        // store repeats a few files under thousands of names.)
+        if (shared && lookedUpNames.insert({ info.st_dev, info.st_ino }).second) {
+            markOtherNames(device(info), inode(info), 0);
+            if (lookedUpNames.size() > 32768)
+                lookedUpNames.clear(); // bounded; a repeated look is only slower
+        }
+        if (pendingLeaves.size() == 64 * kLeafColumns) flushLeaves(pendingLeaves, false);
+        if (pendingLinkedLeaves.size() == 64 * kLeafColumns) flushLeaves(pendingLinkedLeaves, true);
+    }
+    // Once is enough until shared() next keeps an answer: a work is a single
+    // transaction, so the count and the names it stands for appear together.
+    void countLinkedName()
+    {
+        if (linkedCounted)
+            return;
+        sql("UPDATE cache_info SET value=value+1 WHERE key='linked-names'");
+        linkedCounted = true;
     }
     void flushLeaves()
     {
-        if (pendingLeaves.isEmpty()) return;
-        const int rows = pendingLeaves.size() / 13;
-        auto query = bulkInserts.find(rows);
-        if (query == bulkInserts.end()) {
+        flushLeaves(pendingLeaves, false);
+        flushLeaves(pendingLinkedLeaves, true);
+    }
+    void flushLeaves(QVariantList& pending, bool linked)
+    {
+        if (pending.isEmpty()) return;
+        if (linked)
+            countLinkedName();
+        const int rows = pending.size() / kLeafColumns;
+        auto& statements = linked ? linkedBulkInserts : bulkInserts;
+        auto query = statements.find(rows);
+        if (query == statements.end()) {
             QStringList values;
             for (int i = 0; i < rows; ++i)
-                values.append(QStringLiteral("(?,?,?,?,?,?,?,?,?,?,?,?,?)"));
-            query = bulkInserts.emplace(rows, prepared(
-                "INSERT INTO entries(parent,name,kind,bytes,files,unknowns,known,device,inode,mtime,ctime,seen,scope) VALUES "
+                values.append(linked ? QStringLiteral("(?,?,?,?,?,?,?,?,?,?,?,?,?,1)")
+                                     : QStringLiteral("(?,?,?,?,?,?,?,?,?,?,?,?,?,0)"));
+            query = statements.emplace(rows, prepared(
+                "INSERT INTO entries(parent,name,kind,bytes,files,unknowns,known,device,inode,mtime,ctime,seen,scope,links) VALUES "
                 + values.join(','))).first;
         }
-        exec(query->second, pendingLeaves);
+        exec(query->second, pending);
         query->second.finish();
-        pendingLeaves.clear();
+        pending.clear();
     }
     Node ensureDirectory(const QString& path)
     {
@@ -564,7 +709,7 @@ public:
         exec(childTotals, {id});
         childTotals.next();
         const QVariantList values{childTotals.value(0), childTotals.value(1), childTotals.value(2),
-            childTotals.value(3).toLongLong() + (known ? 0 : 1), known, work.session, id};
+            childTotals.value(3).toLongLong() + (known ? 0 : 1), childTotals.value(4), known, work.session, id};
         childTotals.finish();
         exec(saveTotals, values);
         saveTotals.finish();
@@ -621,6 +766,12 @@ public:
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value", { verificationEpoch });
     }
     void watch(const QString&, const struct stat&) {} // watches belong only to visible subscriptions
+    // Keeps a directory's total in step with its own blocks. The caller
+    // carries the difference on to the ancestors.
+    void setOwn(qint64 id, qint64 own)
+    {
+        sql("UPDATE entries SET bytes=bytes+?-own,own=? WHERE id=? AND own<>?", { own, own, id, own });
+    }
     void scan(const QString& path, bool recursive)
     {
         if (scopeFor(path) == 2)
@@ -632,6 +783,8 @@ public:
         recursive = recursive || !root.known;
         struct stat initialInfo { };
         const bool rootIdentified = ::stat(QFile::encodeName(path).constData(), &initialInfo) == 0;
+        if (rootIdentified && S_ISDIR(initialInfo.st_mode))
+            setOwn(root.id, blocks(initialInfo));
         struct Frame {
             qint64 id;
             QString path;
@@ -736,11 +889,12 @@ public:
                     continue;
                 }
                 ++result.fileStats;
+                filesystemOf(info.st_dev, ::dirfd(frame.dir));
                 if (frame.fresh && !S_ISDIR(info.st_mode)) {
                     const int scope = scopeFor(childPath);
                     insertLeaf(frame.id, name, info, scope);
                     if (!scope && S_ISREG(info.st_mode)) {
-                        work.progress->bytes.fetch_add(directorySizeFileBytes(info), std::memory_order_relaxed);
+                        work.progress->bytes.fetch_add(progressBytes(info), std::memory_order_relaxed);
                         work.progress->files.fetch_add(1, std::memory_order_relaxed);
                     }
                     continue;
@@ -757,7 +911,7 @@ public:
                 if (current.scope)
                     continue;
                 if (current.kind == 2) {
-                    work.progress->bytes.fetch_add(directorySizeFileBytes(info), std::memory_order_relaxed);
+                    work.progress->bytes.fetch_add(progressBytes(info), std::memory_order_relaxed);
                     work.progress->files.fetch_add(1, std::memory_order_relaxed);
                 } else if (current.kind == 1) {
                     work.progress->folders.fetch_add(1, std::memory_order_relaxed);
@@ -806,10 +960,12 @@ public:
                     "END,verified='' WHERE id=?",
                     { root.id });
                 result.changedDirectories.push_back(path);
-            } else
+            } else {
                 sql("UPDATE entries SET device=?,inode=?,mtime=?,ctime=? WHERE id=?",
                     { device(rootInfo), inode(rootInfo), stamp(rootInfo.st_mtim), stamp(rootInfo.st_ctim),
                         root.id });
+                setOwn(root.id, blocks(rootInfo)); // a listing that added entries may have grown it
+            }
         }
         root = node(root.id);
         propagate(root.parent, root.contribution() - before.contribution());
@@ -869,7 +1025,8 @@ public:
                 return;
             }
             watch(currentPath, info);
-            const bool changed = root.modified != stamp(info.st_mtim) || root.changed != stamp(info.st_ctim);
+            const bool changed = root.modified != stamp(info.st_mtim) || root.changed != stamp(info.st_ctim)
+                || root.own != blocks(info);
             if (!changed && mode == Verify::Resume && verifiedThisEpoch(root)) {
                 ::close(fd); // already verified in this verification epoch
                 return;
@@ -917,11 +1074,14 @@ public:
                     continue;
                 struct stat info { };
                 ++result.fileStats;
-                if (directoryMetadataAt(frame.fd, QFile::encodeName(child.name).constData(), &info) != 0
+                const bool found = directoryMetadataAt(frame.fd, QFile::encodeName(child.name).constData(), &info) == 0;
+                if (found)
+                    filesystemOf(info.st_dev, frame.fd);
+                if (!found
                     || !S_ISREG(info.st_mode) || child.device.toULongLong() != quint64(info.st_dev)
                     || child.inode.toULongLong() != quint64(info.st_ino)
                     || child.modified != stamp(info.st_mtim) || child.changed != stamp(info.st_ctim)
-                    || child.totals.bytes != directorySizeFileBytes(info))
+                    || child.totals.bytes != disk(info))
                     updatePath(QDir(frame.path).filePath(child.name));
             }
         } catch (...) {
@@ -973,7 +1133,7 @@ public:
                     changed.push_back({ current, true });
                 return false; // rebuilt as a whole
             }
-            if (n.modified != stamp(info.st_mtim) || n.changed != stamp(info.st_ctim))
+            if (n.modified != stamp(info.st_mtim) || n.changed != stamp(info.st_ctim) || n.own != blocks(info))
                 changed.push_back({ current, false });
             return n.totals.folders > 0;
         };
@@ -1016,6 +1176,7 @@ public:
                     child.modified = directoryBatch.value(7).toLongLong();
                     child.changed = directoryBatch.value(8).toLongLong();
                     child.scope = directoryBatch.value(9).toInt();
+                    child.own = directoryBatch.value(10).toLongLong();
                     if (child.scope)
                         continue; // mounted and virtual filesystems are accounted for on their own
                     const auto parent = parents.constFind(child.parent);
@@ -1083,6 +1244,13 @@ public:
             scan(parentPath, true);
             return;
         }
+        // An entry that came or went can grow or shrink the directory itself.
+        if (parent.own != blocks(parentInfo)) {
+            const Node before = parent;
+            setOwn(parent.id, blocks(parentInfo));
+            parent = node(parent.id);
+            propagate(parent.parent, parent.contribution() - before.contribution());
+        }
         const QString name = QFileInfo(path).fileName();
         const Node old = child(parent.id, name);
         struct stat info { };
@@ -1107,9 +1275,10 @@ public:
                 propagate(parent.id, { 0, 0, 0, 1 });
             return;
         }
+        filesystemOf(info.st_dev, -1, parentPath);
         if (old.id && old.device == device(info) && old.inode == inode(info)
             && old.modified == stamp(info.st_mtim) && old.changed == stamp(info.st_ctim)
-            && (old.kind != 2 || old.totals.bytes == directorySizeFileBytes(info)))
+            && (old.kind == 1 ? old.own == blocks(info) : old.totals.bytes == disk(info)))
             return;
         const Node next = upsert(parent.id, name, info, false, &old, scopeFor(path, old.scope));
         propagate(parent.id, next.contribution() - old.contribution());
@@ -1193,6 +1362,48 @@ public:
         propagate(old.parent, Totals { } - old.contribution());
         propagate(parent.id, old.contribution());
     }
+    // Bytes the stored total of a tree holds more than once: every name of
+    // a file beyond the first one inside this tree. Stored totals add up all
+    // names, which keeps every update a plain difference; what a tree shares
+    // within itself depends on where one looks from (a name whose other name
+    // lies outside the tree counts in full), so it is taken off here. Trees
+    // without such names (most) cost nothing, and the answer is kept until
+    // one of those names changes (see the 'linked-names' counter).
+    qint64 shared(const QString& requested, const Node& n, bool fresh = false)
+    {
+        if (n.kind != 1 || n.totals.links < 2)
+            return 0;
+        linkedCounted = false; // names recorded after this answer count again
+        auto counter = sql("SELECT value FROM cache_info WHERE key='linked-names'");
+        const QString key = QString::number(n.id) + QLatin1Char(':')
+            + (counter.next() ? counter.value(0).toString() : QString());
+        counter.finish();
+        if (!fresh) {
+            auto kept = sql("SELECT shared FROM roots WHERE path=? AND shared_key=?", { requested, key });
+            if (kept.next())
+                return kept.value(0).toLongLong();
+        }
+        if (!sharedReady) {
+            // Only directories that hold such names are entered, and only
+            // those names are read. The join order and the index are stated:
+            // left to itself SQLite walks every file of the database in
+            // identity order, whatever the size of the tree asked about.
+            sharedBytes = prepared(
+                "WITH RECURSIVE tree(id) AS (SELECT ? UNION ALL SELECT e.id FROM entries e JOIN tree t ON e.parent=t.id "
+                "WHERE e.kind=1 AND e.links>0 AND e.scope=0) "
+                "SELECT COALESCE(SUM(extra),0) FROM (SELECT SUM(f.bytes)-MAX(f.bytes) AS extra FROM tree t "
+                "CROSS JOIN entries f INDEXED BY link_parent ON f.parent=t.id "
+                "WHERE f.kind=2 AND f.links>0 AND f.scope=0 "
+                "GROUP BY f.device,f.inode HAVING COUNT(*)>1)");
+            sharedReady = true;
+        }
+        exec(sharedBytes, { n.id });
+        const qint64 extra = sharedBytes.next() ? sharedBytes.value(0).toLongLong() : 0;
+        sharedBytes.finish();
+        if (!readOnly)
+            sql("UPDATE roots SET shared=?,shared_key=? WHERE path=?", { extra, key, requested });
+        return extra;
+    }
     DirectorySizeSnapshot snapshot(const QString& requested)
     {
         DirectorySizeSnapshot s;
@@ -1214,7 +1425,7 @@ public:
         // An ancestor created while indexing a child is a lower bound, not a
         // completed cached total for the entire ancestor (notably "/").
         s.available = n.known;
-        s.totals.bytes = n.totals.bytes;
+        s.totals.bytes = n.totals.bytes - shared(requested, n, work.verify.contains(requested));
         s.totals.files = int(n.totals.files);
         s.totals.folders = int(n.totals.folders);
         s.canonicalPath = canonical.value(requested, requested);
@@ -1252,7 +1463,8 @@ public:
         s.checkedAt = QDateTime::currentDateTimeUtc();
         auto children
             = sql("SELECT name,kind,CASE WHEN scope=2 THEN 0 ELSE bytes END,"
-                  "CASE WHEN scope=2 THEN 0 ELSE files END,CASE WHEN scope=2 THEN 0 ELSE folders END "
+                  "CASE WHEN scope=2 THEN 0 ELSE files END,CASE WHEN scope=2 THEN 0 ELSE folders END,"
+                  "CASE WHEN scope=2 OR kind<>1 THEN 0 ELSE links END "
                   "FROM entries WHERE parent=? ORDER BY id LIMIT 512",
                 { n.id });
         int childBudget = 64 * 1024;
@@ -1261,8 +1473,10 @@ public:
             childBudget -= childPath.size() * 2 + 2048;
             if (childBudget < 0) break;
             s.totals.children.insert(childPath,
+                // "shared": the folder holds several names of one file, so its
+                // bytes here (every name) exceed what it occupies.
                 QVariantMap { { "directory", children.value(1).toInt() == 1 }, { "bytes", children.value(2) },
-                    { "files", children.value(3) },
+                    { "files", children.value(3) }, { "shared", children.value(5).toLongLong() > 1 },
                     { "folders",
                         children.value(4).toLongLong() + (children.value(1).toInt() == 1 ? 1 : 0) } });
         }
@@ -1526,14 +1740,19 @@ public:
                         continue;
                     }
                     const auto old = child(parent.id, QFileInfo(path).fileName());
+                    filesystemOf(info.st_dev, -1, parentPath);
                     n = upsert(parent.id, QFileInfo(path).fileName(), info, false, &old);
                     propagate(parent.id, n.contribution() - old.contribution());
                     updatePeers(n, info);
                     ++result.fileStats;
-                } else
+                } else {
+                    selected.totals.bytes += blocks(info); // a link or special file: its own blocks, usually none
                     continue;
+                }
                 const auto amount = n.contribution(false);
-                selected.totals.bytes += amount.bytes;
+                // Each selected folder counts a file once; a file shared by two
+                // selected items still counts in both.
+                selected.totals.bytes += amount.bytes - shared(path, n);
                 selected.totals.files += int(amount.files);
                 selected.totals.folders += int(amount.folders);
                 if (amount.unknowns) {
@@ -1575,7 +1794,9 @@ public:
         byId = QSqlQuery(); byName = QSqlQuery(); insert = QSqlQuery(); update = QSqlQuery();
         childTotals = QSqlQuery(); saveTotals = QSqlQuery(); anyChild = QSqlQuery();
         childBatch = QSqlQuery(); directoryBatch = QSqlQuery();
+        unflaggedNames = QSqlQuery(); sharedBytes = QSqlQuery(); sharedReady = false;
         bulkInserts.clear();
+        linkedBulkInserts.clear();
         db.close();
     }
     void accountOwnFiles()
@@ -1586,8 +1807,12 @@ public:
             = QDir(ownDirectory).entryInfoList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot);
         qint64 ownBytes = 0;
         int ownFiles = 0;
+        const auto onDisk = [](const QString& path) {
+            struct stat info { };
+            return ::lstat(QFile::encodeName(path).constData(), &info) == 0 ? qint64(directorySizeDiskBytes(info)) : 0;
+        };
         for (const auto& file : artifacts) {
-            ownBytes += file.size();
+            ownBytes += onDisk(file.absoluteFilePath());
             ++ownFiles;
         }
         for (auto it = result.snapshots.begin(); it != result.snapshots.end(); ++it) {
@@ -1617,7 +1842,7 @@ public:
                 for (const auto& path : selectedOwnFiles.value(it.key())) {
                     const QFileInfo file(path);
                     if (file.exists()) {
-                        it->totals.bytes += file.size();
+                        it->totals.bytes += onDisk(path);
                         ++it->totals.files;
                     }
                 }
@@ -1635,8 +1860,18 @@ public:
     QSqlDatabase db;
     QSqlQuery byId, byName, insert, update;
     QSqlQuery childTotals, saveTotals, anyChild, childBatch, directoryBatch;
-    std::map<int, QSqlQuery> bulkInserts;
-    QVariantList pendingLeaves; // At most 64 rows; no per-tree metadata retained in memory.
+    QSqlQuery unflaggedNames, sharedBytes;
+    std::set<std::pair<dev_t, ino_t>> lookedUpNames;
+    bool linkedCounted = false;
+    bool sharedReady = false, readOnly = false;
+    // Per device: whether its filesystem reports allocated blocks.
+    std::map<dev_t, bool> reportsBlocks;
+    dev_t lastDevice = 0;
+    bool deviceKnown = false, trustZeroBlocks = true;
+    static constexpr int kLeafColumns = 13;
+    std::map<int, QSqlQuery> bulkInserts, linkedBulkInserts;
+    // At most 64 rows each; no per-tree metadata retained in memory.
+    QVariantList pendingLeaves, pendingLinkedLeaves;
     QHash<QString, QString> canonical;
     QSet<QString> mountBoundaries;
     QSet<QString> virtualRoots;

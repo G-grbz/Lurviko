@@ -31,6 +31,20 @@ public:
     static DirectorySizeIndex* instance();
     static DirectorySizeIndex* existing();
 
+    // While disabled no size work of any kind is accepted: no scans, no
+    // database access, no remembered hints. Directory watches and their
+    // directoryChanged/fileChanged signals keep serving the file lists.
+    bool enabled() const;
+    void setEnabled(bool enabled);
+    // Caches of earlier formats are normally removed by the first scan;
+    // without scans they would stay on the disk forever.
+    void removeObsoleteCaches();
+    // Bytes the stored sizes occupy, outdated formats and damaged copies included.
+    qint64 cacheBytes() const;
+    // Deletes them as soon as no worker has the database open. Only while
+    // disabled; enabling again meanwhile waits until the files are gone.
+    void clearCache();
+
     DirectorySizeSnapshot snapshot(const QString& path) const;
     bool request(const QString& path, bool forceVerification = false);
     // One initial background fill; persisted totals avoid another full scan at startup.
@@ -55,6 +69,8 @@ public:
     std::shared_ptr<std::atomic_int> foregroundDemand() const;
 
 signals:
+    void enabledChanged(bool enabled);
+    void cacheCleared();
     void directoryChanged(const QString& path);
     void fileChanged(const QString& directory, const QString& path);
     void snapshotChanged(const QString& path);
@@ -67,6 +83,7 @@ private:
     std::unique_ptr<Private> d;
     void startPending();
     void startPeek();
+    void startClearing();
     void recoverLostEvents();
     void updateWatches();
     void readEvents();

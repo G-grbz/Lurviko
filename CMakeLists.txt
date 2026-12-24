@@ -204,6 +204,10 @@ qt_add_executable(lurviko
     src/sambasharemanager.h
     src/directorysizeworker.cpp
     src/directorysizeworker.h
+    src/diskusagescan.cpp
+    src/diskusagescan.h
+    src/foldersizesettings.cpp
+    src/foldersizesettings.h
     src/directorysizeindex.cpp
     src/directorywatchsubscription.h
     src/directorysizeindex.h
@@ -404,6 +408,7 @@ qt_add_qml_module(lurviko
         qml/components/CategoryGroupedView.qml
         qml/components/PhotoViewer.qml
         qml/components/VideoViewer.qml
+        qml/components/MiniVideoControl.qml
         qml/components/VideoMetadata.js
         qml/components/SubtitleBackdrop.qml
         qml/components/SubtitleLabel.qml

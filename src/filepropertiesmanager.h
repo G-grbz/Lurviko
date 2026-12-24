@@ -149,6 +149,7 @@ private:
     void inspectInternal(const QString &urlOrPath, bool cached);
     void attachCachedSource(FilePropertiesManager *source, int generation);
     void attachSizeIndex();
+    void measureOnDisk(const QStringList &paths, int generation);
     static FilePropertiesManager *cachedStats(const QString &path, bool lookupOnly = false);
     QPointer<FilePropertiesManager> m_cachedSource;
     QMetaObject::Connection m_cachedPropertiesConnection, m_cachedCalculatingConnection;

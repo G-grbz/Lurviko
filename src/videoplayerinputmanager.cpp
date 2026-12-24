@@ -60,7 +60,11 @@ void VideoPlayerInputManager::unregisterViewer(QObject *viewer)
 bool VideoPlayerInputManager::hasVisibleViewer() const
 {
     for (const auto &viewer : m_viewers) {
-        if (!viewer.isNull() && viewer->property("visible").toBool())
+        if (viewer.isNull() || !viewer->property("visible").toBool())
+            continue;
+        // A picture playing next to the files leaves the keyboard to them.
+        const QVariant captures = viewer->property("capturesKeyboard");
+        if (!captures.isValid() || captures.toBool())
             return true;
     }
     return false;

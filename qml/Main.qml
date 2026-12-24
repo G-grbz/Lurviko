@@ -57,6 +57,7 @@ ApplicationWindow {
         category: "Window"
         // -1 means a pre-v0.5.13 settings file that only had fullScreen.
         property int windowMode: -1
+        property real videoSplitRatio: 0.45
         property bool fullScreen: false
     }
 
@@ -133,6 +134,60 @@ ApplicationWindow {
     // the top-level ApplicationWindow avoids Shortcut ambiguity with the file
     // browser and also works while the dedicated fullscreen window is active.
     property var activeVideoViewer: null
+    readonly property bool videoOwnsKeyboard: activeVideoViewer !== null && activeVideoViewer.capturesKeyboard
+
+    // The one player for videos opened while browsing. It lives here, not in a
+    // page, so changing folder, closing a tab or going to Discover does not
+    // end the video. Created on first use and released when it closes.
+    readonly property var videoPlayer: browsingVideoLoader.item
+    // The gallery or DLNA page the video came from; null once it is gone.
+    property QtObject videoMetadataOwner: null
+
+    function openVideo(files, index, metadataOwner) {
+        browsingVideoLoader.active = true
+        const viewer = browsingVideoLoader.item
+        if (!viewer) return false
+        root.videoMetadataOwner = metadataOwner || null
+        // Folder videos never search TMDB; only the media pages do.
+        viewer.metadataManager = metadataOwner ? viewer.ownMetadata : null
+        viewer.metadataForItem = metadataOwner ? root.videoMetadataFor : null
+        viewer.openFiles(files, index)
+        return true
+    }
+    function focusCurrentPage() {
+        const page = stack.currentItem
+        const target = page && page.activePane ? page.activePane : page
+        if (target) target.forceActiveFocus()
+    }
+    function videoMetadataFor(item) {
+        if (!item) return null
+        const owner = root.videoMetadataOwner
+        if (owner && typeof owner.viewerMetadataFor === "function") return owner.viewerMetadataFor(item)
+        const metadata = root.videoPlayer ? root.videoPlayer.ownMetadata : null
+        const path = String(item.path || "")
+        return metadata && path.length && !path.startsWith("dlna://")
+            ? metadata.cachedLookup(path, String(metadata.preferredLanguage || "tr")) : null
+    }
+    Loader {
+        id: browsingVideoLoader
+        active: false
+        sourceComponent: VideoViewer {
+            objectName: "browsingVideoViewer"
+            // The page's own manager goes with the page. Created per video
+            // session, so it reads the current TMDB token and language.
+            readonly property TmdbMetadataManager ownMetadata: TmdbMetadataManager { }
+            lang: root.appLang
+            hostWindow: root
+            browseAlong: true
+            splitSlot: videoSplitSlot.hasRoom ? videoSplitArea : null
+            onBrowseRequested: function(location) { root.browse(location) }
+            onClosed: Qt.callLater(function() {
+                // Another video may have been opened in the same moment.
+                if (browsingVideoLoader.item && !browsingVideoLoader.item.visible)
+                    browsingVideoLoader.active = false
+            })
+        }
+    }
 
     function videoPlayerAction(action) {
         const target = root.activeVideoViewer
@@ -155,18 +210,18 @@ ApplicationWindow {
     Shortcut {
         sequences: KeyboardShortcuts.bindings["fullscreen"]
         context: Qt.ApplicationShortcut
-        enabled: !KeyboardShortcuts.editorOpen && !root.mediaViewerConsumesF11 && !root.activeVideoViewer
+        enabled: !KeyboardShortcuts.editorOpen && !root.mediaViewerConsumesF11 && !root.videoOwnsKeyboard
         onActivated: root.toggleFullScreen()
     }
 
-    Shortcut { sequences: KeyboardShortcuts.bindings["video_close"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.activeVideoViewer !== null && !root.activeVideoViewer.hostFullScreen; onActivated: root.videoPlayerAction("escape") }
-    Shortcut { sequences: KeyboardShortcuts.bindings["video_play"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.activeVideoViewer !== null; onActivated: root.videoPlayerAction("toggle") }
-    Shortcut { sequences: KeyboardShortcuts.bindings["video_back"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.activeVideoViewer !== null; onActivated: root.videoPlayerAction("left") }
-    Shortcut { sequences: KeyboardShortcuts.bindings["video_forward"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.activeVideoViewer !== null; onActivated: root.videoPlayerAction("right") }
-    Shortcut { sequences: KeyboardShortcuts.bindings["video_volume_up"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.activeVideoViewer !== null; onActivated: root.videoPlayerAction("up") }
-    Shortcut { sequences: KeyboardShortcuts.bindings["video_volume_down"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.activeVideoViewer !== null; onActivated: root.videoPlayerAction("down") }
-    Shortcut { sequences: KeyboardShortcuts.bindings["video_mute"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.activeVideoViewer !== null; onActivated: root.videoPlayerAction("mute") }
-    Shortcut { sequences: KeyboardShortcuts.bindings["fullscreen"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.activeVideoViewer !== null; onActivated: root.videoPlayerAction("fullscreen") }
+    Shortcut { sequences: KeyboardShortcuts.bindings["video_close"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.videoOwnsKeyboard && !root.activeVideoViewer.hostFullScreen; onActivated: root.videoPlayerAction("escape") }
+    Shortcut { sequences: KeyboardShortcuts.bindings["video_play"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.videoOwnsKeyboard; onActivated: root.videoPlayerAction("toggle") }
+    Shortcut { sequences: KeyboardShortcuts.bindings["video_back"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.videoOwnsKeyboard; onActivated: root.videoPlayerAction("left") }
+    Shortcut { sequences: KeyboardShortcuts.bindings["video_forward"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.videoOwnsKeyboard; onActivated: root.videoPlayerAction("right") }
+    Shortcut { sequences: KeyboardShortcuts.bindings["video_volume_up"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.videoOwnsKeyboard; onActivated: root.videoPlayerAction("up") }
+    Shortcut { sequences: KeyboardShortcuts.bindings["video_volume_down"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.videoOwnsKeyboard; onActivated: root.videoPlayerAction("down") }
+    Shortcut { sequences: KeyboardShortcuts.bindings["video_mute"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.videoOwnsKeyboard; onActivated: root.videoPlayerAction("mute") }
+    Shortcut { sequences: KeyboardShortcuts.bindings["fullscreen"]; context: Qt.ApplicationShortcut; enabled: !KeyboardShortcuts.editorOpen && root.videoOwnsKeyboard; onActivated: root.videoPlayerAction("fullscreen") }
     property var appCloudAuth: cloudAuth
     property var appGoogleDrive: googleDrive
     property var appOneDrive: oneDrive
@@ -510,6 +565,7 @@ ApplicationWindow {
         if (appOperations.activeOperationCountAll() > 0) {
             appOperations.setKeepRunningAfterLastWindow(true)
             appOperations.handOverAllToSystemProgress()
+            if (root.activeVideoViewer) root.activeVideoViewer.close()
             root.quitWhenOperationsFinish = true
             close.accepted = true
             return
@@ -904,6 +960,7 @@ ApplicationWindow {
                 favoritesModel: favoritesModel
                 storageModel: storageModel
                 musicPlayer: globalMusicPlayer
+                videoPlayer: root.videoPlayer
                 // Read the location from the panel that is actually on screen.
                 // A freshly constructed BrowserPane starts at Home for one frame;
                 // keeping a separate cached value made that transient path stick.
@@ -980,6 +1037,60 @@ ApplicationWindow {
                         onMinimizeRequested: root.minimizeExpandedMusic()
                         onDetachRequested: root.openDetachedMusic()
                         onAttachRequested: root.openExpandedMusic()
+                    }
+                }
+            }
+
+            // Second half of the workspace while a video plays in split view.
+            // It is outside the page stack, so every page keeps the video.
+            Item {
+                id: videoSplitSlot
+                objectName: "videoSplitSlot"
+                readonly property real available: Math.max(0, shellLayout.width - appSidebar.width)
+                readonly property int smallestVideo: 280
+                // Two file panes need more than one; pages say what they need.
+                readonly property real smallestPage: stack.currentItem && stack.currentItem.minimumPageWidth !== undefined
+                    ? stack.currentItem.minimumPageWidth : 590
+                readonly property bool hasRoom: available - smallestPage >= smallestVideo
+                visible: root.videoPlayer !== null && root.videoPlayer.visible
+                         && root.videoPlayer.presentation === "split" && hasRoom
+                Layout.fillHeight: true
+                Layout.topMargin: shellLayout.chromeOverlap
+                Layout.preferredWidth: Math.round(Math.max(smallestVideo, Math.min(available - smallestPage,
+                                                  available * windowSettings.videoSplitRatio)))
+                Layout.minimumWidth: Layout.preferredWidth
+                Layout.maximumWidth: Layout.preferredWidth
+
+                Item {
+                    id: videoSplitArea
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 8
+                    anchors.topMargin: 8
+                    anchors.bottomMargin: 8
+                }
+                MouseArea {
+                    id: videoSplitHandle
+                    objectName: "videoSplitHandle"
+                    width: 10
+                    height: parent.height
+                    hoverEnabled: true
+                    preventStealing: true
+                    cursorShape: Qt.SplitHCursor
+                    onPositionChanged: function(mouse) {
+                        if (!pressed || videoSplitSlot.available <= 0) return
+                        const right = videoSplitSlot.x + videoSplitSlot.width
+                        const left = mapToItem(shellLayout, mouse.x, 0).x - width / 2
+                        windowSettings.videoSplitRatio = Math.max(0.2, Math.min(0.75,
+                            (right - left) / videoSplitSlot.available))
+                    }
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 3
+                        height: 42
+                        radius: 2
+                        color: videoSplitHandle.pressed || videoSplitHandle.containsMouse
+                               ? AppTheme.accent : AppTheme.borderStrong
                     }
                 }
             }
@@ -1258,7 +1369,8 @@ ApplicationWindow {
         }
         width: {
             const host = root.activeMusicDockHost || root.activeMusicPlayerArea
-            return host ? host.width : Math.max(1, root.width - x - AppTheme.shellMargin)
+            return host ? host.width : Math.max(1, root.width - x - AppTheme.shellMargin
+                                                   - (videoSplitSlot.visible ? videoSplitSlot.width : 0))
         }
         height: implicitHeight
         lang: root.appLang
@@ -1383,7 +1495,8 @@ ApplicationWindow {
         // modal/overlay stacking can otherwise hide the transfer cards while
         // the separate status-bar compact indicator remains functional.
         parent: Overlay.overlay
-        z: 0
+        // A video playing in the corner must not cover the transfer cards.
+        z: root.videoPlayer && root.videoPlayer.overWorkspace ? 1 : 0
         anchors.fill: parent
         lang: root.appLang
         presentation: unifiedOperationPresentation

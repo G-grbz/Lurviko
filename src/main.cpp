@@ -82,6 +82,7 @@
 #include "sambasharemanager.h"
 #include "gitoperations.h"
 #include "directorysizeindex.h"
+#include "foldersizesettings.h"
 #include "filemanager1interface.h"
 #include "tmdbmetadatamanager.h"
 #include "dlnamediamanager.h"
@@ -484,6 +485,8 @@ int main(int argc, char *argv[])
         [](QQmlEngine *, QJSEngine *) -> QObject * { return new DiskImageManager; });
 
     qmlRegisterSingletonInstance("Lurviko.Backend", 1, 0, "PreviewSettings", PreviewSettings::instance());
+    // Read before any view exists: while off, the size service stays idle.
+    qmlRegisterSingletonInstance("Lurviko.Backend", 1, 0, "FolderSizes", FolderSizeSettings::instance());
     // Shared folders for the badge of every view, read once and watched.
     qmlRegisterSingletonInstance("Lurviko.Backend", 1, 0, "SambaShares", SambaShareIndex::instance());
     qmlRegisterSingletonType<FileDialogIntegration>("Lurviko.Backend", 1, 0, "FileDialogIntegration",
@@ -786,7 +789,16 @@ int main(int argc, char *argv[])
     // Start after the first frame without requiring entry into a filesystem
     // folder. Visible requests can interrupt the shared low-priority writer
     // without losing completed subtrees; a cached root does not start over.
-    QTimer::singleShot(1200, &app, [] { DirectorySizeIndex::instance()->warmup(); });
+    // While folder sizes are switched off this only drops outdated caches.
+    QTimer::singleShot(1200, &app, [] {
+        auto *sizes = DirectorySizeIndex::instance();
+        if (sizes->enabled())
+            sizes->warmup();
+        else
+            sizes->removeObsoleteCaches();
+    });
+    QObject::connect(FolderSizeSettings::instance(), &FolderSizeSettings::enabledChanged, &app,
+                     [] { DirectorySizeIndex::instance()->warmup(); }); // ignored while off
     // Files deleted or created in a terminal or another file manager below
     // the open folders send no event. Coming back to this window is when
     // their sizes are looked at again.

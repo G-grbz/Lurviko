@@ -4,12 +4,34 @@ Validated on 2 November 2026 with Qt 6.12.0, GCC 16.2.1 and Linux.
 These results describe isolated local fixtures, not a benchmark of the user's
 entire home directory or of the running desktop application.
 
+## The setting
+
+Everything below describes **All settings → Behavior → Keep folder sizes up to
+date**, which is off by default (`FolderSizes/enabled`, QML `FolderSizes`,
+`src/foldersizesettings.*`).
+
+While it is off, `DirectorySizeIndex` accepts no work: no warmup, no requests, no
+hints from file operations, no comparison when the window regains focus, and the
+database is neither opened nor created. The status bar shows no size and Home
+cards show no totals. The service's directory watches stay, because the file
+lists use the same events; they cost nothing while nothing changes. Properties
+measures the chosen items with `src/diskusagescan.*`: several threads read the
+tree once, count it like `du`, and keep nothing. Closing the dialog cancels it.
+A database from an earlier use of the setting is left in place until **Clear**
+beside the setting deletes it (with the setting on, sizes are then collected
+anew); when the setting is switched on again its totals are treated as unverified.
+
+On an 8-thread machine with ext4 on NVMe (24 December 2026, 2,660,673 files in
+198,694 folders, metadata already cached) the direct scan took 1.4 s against
+8.0 s for `du -sx`, with the same byte count. A home folder of 4.9 million files,
+too large for the metadata cache, took 7 to 10 s against 56 s.
+
 ## Implementation
 
 - `src/directorysizeindex.{h,cpp}` owns the shared demand queue, bounded memory
   snapshots, cancellation, signals and one nonblocking inotify descriptor.
-- `src/directorysizestore.cpp` and `src/directorysizestore_p.h` keeps file metadata and recursive logical
-  totals in SQLite. A serial writer performs scans and applies changes; a
+- `src/directorysizestore.cpp` and `src/directorysizestore_p.h` keeps file metadata and recursive
+  on-disk totals in SQLite. A serial writer performs scans and applies changes; a
   separate single-worker lane reads cached totals and installs visible watches.
   At most two service workers run concurrently. Direct disk Properties and
   footer requests use this service; their former separate background pool is gone.
@@ -349,12 +371,144 @@ holding 60,000 files). These figures are not a benchmark of cold metadata,
 hard disks or network filesystems, where one `stat` per directory can be far
 slower; the cost-proportional interval is what bounds the work there.
 
-Remaining difference from `du`: totals are logical sizes (allocated size for
-sparse files), not allocated blocks, so a tree of many small files reads lower
-than `du` without `--apparent-size`.
+At this point totals were still logical sizes (allocated size for sparse
+files), not allocated blocks, so a tree of many small files read lower than
+`du` without `--apparent-size`. The last section replaces that accounting.
 
 The size suite has 49 checks. New ones cover deep external deletion, creation
 and replacement found by both comparisons with their listing and stat counts,
 Refresh on an already verified tree, stale records with a reused inode number,
 and the rate-limited comparison on focus return and on a new reader. The
 Refresh and inode cases fail against the previous store.
+
+## Follow-up: sizes are bytes on disk
+
+Requested on 24 December 2026: the footer must show what a folder really
+occupies on disk, without spending noticeably more CPU or memory. The earlier
+accounting could not be corrected in place: it summed `min(allocated, length)`
+per file, ignored the blocks of directories and counted a file once per name.
+
+The total of a folder is now what `du -s` reports for it:
+
+- every entry that is not a directory counts its allocated blocks
+  (`st_blocks × 512`), so a small file counts its whole block and a sparse or
+  never-written file only what was written;
+- a directory counts its own blocks on top of its contents (`entries.own`,
+  with `bytes = own + sum of children`). A comparison of a cached tree treats a
+  changed block count like a changed timestamp, and a single reported path also
+  refreshes its parent's own blocks;
+- a file with several names (hard links) counts once inside the tree that is
+  asked about, and in full when its other names lie outside that tree;
+- symbolic links count their own blocks (usually none), never their target;
+- other filesystems below the folder stay separate, as before.
+
+"0 blocks" is believed on local filesystems. On FUSE, NFS, SMB, 9p, Ceph, AFS
+and Coda, where it often only means "not reported", a regular file falls back
+to its length; the filesystem type is asked once per device.
+
+### Files with several names
+
+What a tree holds twice depends on where one looks from, so it cannot be a
+stored per-directory sum. Stored totals keep adding every name, which leaves
+every update a plain difference along the ancestor chain. Names of files with
+more than one link are marked (`entries.links`; a directory holds the number
+of such names below it), and the answer for a requested tree subtracts, per
+file with more than one marked name in that tree, all but one of them:
+
+- trees without such names (nearly all) cost nothing: the count on the root
+  record is below two and no query runs;
+- the query enters only directories that hold such names and reads only those
+  names from a covering partial index; its join order and index are stated,
+  because left to itself SQLite walked every file record of the database
+  (0.84 s for any tree in a 6.1 million entry database; with the stated plan a
+  subtree with a few hundred such names takes 0.4 ms);
+- the answer is kept per requested root until a marked name is added, removed
+  or changed anywhere (counter `linked-names` in `cache_info`). Removals and
+  changes are counted by triggers, so no write path can leave a kept answer
+  stale; insertions are counted in code, because an insert trigger would run
+  for every one of millions of ordinary files. Ordinary files do not touch
+  the counter. An explicit Refresh always recomputes;
+- a name recorded while its file had one name is marked when another name of
+  that file turns up (one indexed lookup per file per work, not per name).
+
+Selections count each selected folder this way, and selected plain files once
+per file. Two selected folders that share a file still count it in both; the
+per-child subtotals used for partial selections are not reused for a child
+that holds such names, which gets its own request instead.
+
+### Cache format
+
+The cache moved to `directory-size-index/v2.sqlite`. Converting v1 would need
+a fresh `stat` of every file, which is the whole cost of a scan, so v2 is
+built anew: each tree is scanned once when it is first needed, and the startup
+warmup of `/` does the rest in the background. The first worker removes the
+v1 files (1.6 GB on the reporting machine).
+
+### Measurements
+
+Reporting machine, NVMe/ext4, warm metadata, other work running (load average
+3 to 5), single runs unless stated. `du -sB1` was run directly after each scan.
+
+| Tree | Index | `du -sB1` |
+| --- | --- | --- |
+| 20,203 directories, 273,046 files | 6,609,117,184 | 6,609,117,184 |
+| 11,982 directories, 77,443 files, 4 names of shared files | 41,046,544,384 | 41,046,544,384 |
+
+Six further subtrees of the home directory, chosen for their hard links and
+answered from one scan of the whole home directory, were also identical to
+`du -sB1` to the byte. The amount taken off for names of the same file was
+5.13 GB of 18.4 GB recorded (a media folder kept by a sync tool), 1.51 GB
+(a game library), 1.12 GB and 0.76 GB (two Rust `target` directories),
+0.17 GB (a package store) and 0.05 GB (a `node_modules` tree; most of its
+files have their other name in the package store outside it and count in
+full).
+
+Home directory, 456,099 directories and 4,895,233 files, of which 219,953 are
+names of files with several names:
+
+| Step | Result |
+| --- | --- |
+| First scan, unthrottled, on the loaded machine | 3 min 55 s, 198 CPU seconds, 68 MB peak memory, 1.20 GB database |
+| Total after a comparison, against `du -sx` run right after it | 497,777,205,248 against 497,778,364,416: 1.1 MiB apart on a tree in use |
+| Taken off for names of the same file | 14,436,581,376 bytes, worked out in 0.34 s, then kept |
+| Cached total read by the reader | 4 to 5 ms |
+| Comparison of the unchanged tree by directories | 12.8 s, 8.0 CPU seconds, 35 MB, including one changed directory of 60,000 files listed again |
+
+`du` needed 67 s and 41 CPU seconds for the same tree.
+
+Cost of a first scan compared with the previous store, counted in user-space
+instructions (`perf stat`; repeated runs agree to three digits), because wall
+and CPU time varied by more than the difference on the loaded machine:
+
+| Tree | Before | After |
+| --- | --- | --- |
+| 20,203 directories, 273,046 files, no shared files | 19.57 billion | 20.14 billion (+3%) |
+| One directory holding 80,000 names of four files | 4.98 billion, reporting 400,000,000 bytes | 6.10 billion (+23%), reporting 2,281,472 bytes as `du` does |
+
+Peak memory of the scanning process was 43 MB before and after for the first
+tree. An ordinary file record binds the same thirteen values as before; marked
+names go through a statement of their own and pay for one more index entry,
+which is what the second, artificial tree measures.
+
+### Tests
+
+The size suite has 53 checks and no longer compares with literal byte counts:
+fixtures write real data, and every expectation comes from an independent
+walk in the test that adds up blocks the way `du` does. One check also runs
+`du` itself. New checks cover hard links inside and outside a tree, a name
+marked later, the kept answer after a swap that leaves both the total and the
+number of marked names unchanged (fails with a key made of those two), the
+blocks of directories, and never-written files. The suite passes with its
+fixtures on ext4 and on tmpfs, where directories occupy no blocks. The
+Properties, content-index and file-operation suites were converted the same
+way.
+
+### Limits
+
+- Totals follow `du`, so they share its view of copy-on-write filesystems:
+  blocks shared between reflinked files or snapshots are counted per file.
+- A selection of several folders that share hard-linked files counts those
+  files once per folder (`du a b` in one run would count them once).
+- The running figure shown during a first scan is a lower bound; a file with
+  several names adds an equal share per name until the scan completes.
+- Sizes of single files in lists and in Properties remain their length.

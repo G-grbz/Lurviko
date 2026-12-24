@@ -69,6 +69,8 @@ Item {
     property int tabDragFrom: -1
     property int tabDragTarget: -1
     property bool splitEnabled: false
+    // Room the page needs next to a video in split view (see Main.qml).
+    readonly property int minimumPageWidth: splitEnabled ? 700 : 360
     property bool suppressTabHistory: false
     property bool switchingTabLocation: false
     property var activePane: leftPane

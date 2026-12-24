@@ -2065,7 +2065,7 @@ void ContentIndexModel::applySubtreeScan(const QString &rootPath, const ScanResu
 void ContentIndexModel::reportSizeChanges(const ScanResult &result, const QString &root, const QString &category)
 {
     auto *sizes = DirectorySizeIndex::existing();
-    if (!sizes) return;
+    if (!sizes || !sizes->enabled()) return;
     QStringList changes;
     const auto report = [&](const QString &path) {
         changes.push_back(path);

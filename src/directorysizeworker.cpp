@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <time.h>
 #include <unistd.h>
 #include <cstring>
@@ -26,12 +27,16 @@ struct Child {
     qint64 bytes = 0;
     int files = 0, folders = 0;
     bool directory = false;
+    // Holds a name of a file that has several: its blocks went to whichever
+    // name was met first, so this subtotal cannot stand on its own.
+    bool shared = false;
 };
 using Identity = std::pair<dev_t, ino_t>;
 struct Frame {
     DIR *directory;
     int child;
     Identity identity;
+    bool trustZeroBlocks; // see directorySizeReportsBlocks()
 };
 }
 
@@ -44,6 +49,12 @@ DirectorySizeResult scanDirectorySize(const QString &root,
     std::vector<Child> children;
     std::vector<Frame> stack;
     std::set<Identity> ancestors;
+    // Sizes are bytes on disk, as `du` counts them: the allocated blocks of
+    // files and of the directories themselves, and a file with several names
+    // once. Only such files are remembered.
+    std::set<Identity> counted;
+    dev_t filesystem = 0;
+    bool filesystemKnown = false, trustZeroBlocks = true;
     const auto push = [&](int descriptor, int child) {
         if (descriptor < 0) return;
         struct stat info{};
@@ -52,11 +63,21 @@ DirectorySizeResult scanDirectorySize(const QString &root,
             ::close(descriptor);
             return;
         }
+        if (!filesystemKnown || filesystem != info.st_dev) {
+            struct statfs fs{};
+            trustZeroBlocks = ::fstatfs(descriptor, &fs) != 0 || directorySizeReportsBlocks(long(fs.f_type));
+            filesystem = info.st_dev;
+            filesystemKnown = true;
+        }
+        const bool trust = trustZeroBlocks;
         DIR *directory = ::fdopendir(descriptor);
         if (!directory) { ::close(descriptor); return; }
+        const qint64 own = qint64(info.st_blocks) * 512;
+        result.bytes += own;
+        if (child >= 0) children[child].bytes += own;
         const Identity identity{info.st_dev, info.st_ino};
         ancestors.insert(identity);
-        stack.push_back({directory, child, identity});
+        stack.push_back({directory, child, identity, trust});
     };
     // The explicitly opened root may be an alias. Descendants are opened
     // relative to directory descriptors with O_NOFOLLOW, including replacements.
@@ -85,9 +106,10 @@ DirectorySizeResult scanDirectorySize(const QString &root,
         Child *child = childIndex >= 0 ? &children[childIndex] : nullptr;
         const int descriptor = ::dirfd(frame.directory);
         struct stat info{};
-        // d_type saves stat calls for links, directories and special files.
-        // A regular file still needs one non-following stat for its logical size.
-        const bool haveInfo = (entry->d_type == DT_REG || entry->d_type == DT_UNKNOWN)
+        // d_type saves the stat call for directories, which are measured when
+        // opened. Everything else needs one non-following stat for its blocks:
+        // a long symbolic link occupies a block as well.
+        const bool haveInfo = entry->d_type != DT_DIR
             && directoryMetadataAt(descriptor, entry->d_name, &info, true) == 0;
         const bool directory = entry->d_type == DT_DIR || (haveInfo && S_ISDIR(info.st_mode));
         if (directory) {
@@ -97,9 +119,18 @@ DirectorySizeResult scanDirectorySize(const QString &root,
             push(::openat(descriptor, entry->d_name,
                 O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW), childIndex);
         } else if (haveInfo && S_ISREG(info.st_mode)) {
-            const qint64 bytes = directorySizeFileBytes(info);
+            qint64 bytes = directorySizeDiskBytes(info, frame.trustZeroBlocks);
+            if (info.st_nlink > 1 && bytes > 0) {
+                if (child) child->shared = true;
+                if (!counted.insert({info.st_dev, info.st_ino}).second)
+                    bytes = 0; // another name of a file already counted
+            }
             ++result.files; result.bytes += bytes;
             if (child) { ++child->files; child->bytes += bytes; }
+        } else if (haveInfo) {
+            const qint64 bytes = qint64(info.st_blocks) * 512; // link or special file
+            result.bytes += bytes;
+            if (child) child->bytes += bytes;
         }
         // Budget CPU time, not time spent waiting on storage. No QString,
         // QFileInfo, path normalization or map lookup is needed per descendant.
@@ -120,6 +151,6 @@ DirectorySizeResult scanDirectorySize(const QString &root,
     if (cancelled->load(std::memory_order_relaxed)) return {};
     for (const auto &child : children)
         result.children.insert(child.path, QVariantMap{{"bytes", child.bytes}, {"files", child.files},
-            {"folders", child.folders}, {"directory", child.directory}});
+            {"folders", child.folders}, {"directory", child.directory}, {"shared", child.shared}});
     return result;
 }

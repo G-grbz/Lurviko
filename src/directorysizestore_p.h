@@ -35,6 +35,8 @@ struct DirectorySizeWork {
     // Reconciled trees up to this many cached files are verified file by file
     // (a few hundred milliseconds), larger ones by directory timestamps only.
     qint64 exactFiles = 50000;
+    // Caches written in an earlier, incompatible format; removed by the worker.
+    QStringList obsoleteFiles;
     // Additional known mount boundaries (also useful for isolated topology tests).
     QStringList mountBoundaries;
     QStringList virtualRoots;
