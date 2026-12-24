@@ -237,6 +237,7 @@ Item {
                             }
                             GTextField {
                                 id: editor
+                                keepArrowKeys: true
                                 anchors { left: artwork.right; leftMargin: 5; right: parent.right; rightMargin: 6; verticalCenter: parent.verticalCenter }
                                 height: entry.height - 4
                                 visible: column.index === navigation.activeColumn && browser.inlineRenameUrl === entry.itemUrl

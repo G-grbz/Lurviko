@@ -168,6 +168,15 @@ public:
             "COALESCE(SUM(CASE WHEN scope=0 THEN unknowns ELSE 0 END),0) FROM entries WHERE parent=?");
         saveTotals = prepared("UPDATE entries SET bytes=?,files=?,folders=?,unknowns=?,known=?,verified=? WHERE id=?");
         anyChild = prepared("SELECT 1 FROM entries WHERE parent=? LIMIT 1");
+        childBatch = prepared(
+            QString("SELECT %1 FROM entries WHERE parent=? AND id>? ORDER BY id LIMIT 64").arg(columns));
+        // Subdirectories of up to 64 directories per statement, served by the
+        // partial index directory_parent(parent,id) WHERE kind=1: a directory
+        // holding 100,000 files costs no more than an empty one.
+        directoryBatch = prepared(QStringLiteral(
+            "SELECT id,parent,name,folders,known,device,inode,mtime,ctime,scope FROM entries "
+            "WHERE kind=1 AND parent IN (") + QStringList(kDirectoryBatch, QStringLiteral("?")).join(',')
+            + QLatin1Char(')'));
         {
             auto stored = sql("SELECT value FROM cache_info WHERE key='verification-epoch'");
             if (stored.next())
@@ -250,6 +259,7 @@ public:
         insert = QSqlQuery();
         update = QSqlQuery();
         childTotals = QSqlQuery(); saveTotals = QSqlQuery(); anyChild = QSqlQuery();
+        childBatch = QSqlQuery(); directoryBatch = QSqlQuery();
         bulkInserts.clear();
         if (db.isOpen()) {
             db.rollback();
@@ -270,6 +280,9 @@ public:
     QSqlQuery prepared(const QString& text)
     {
         QSqlQuery q(db);
+        // Every result is read once, front to back. Qt otherwise keeps each
+        // fetched row in a cache, which cost more than the queries themselves.
+        q.setForwardOnly(true);
         if (!q.prepare(text))
             fail(q.lastError().text());
         return q;
@@ -816,7 +829,18 @@ public:
         }
         return true;
     }
-    void verifyTree(const QString& path)
+    // How much of a cached tree verifyTree() compares with the disk.
+    enum class Verify {
+        // Event coverage was lost: stat every file, but skip subtrees already
+        // finished in this verification epoch so an interrupted walk resumes.
+        Resume,
+        // Explicit Refresh, or a tree small enough to be exact on every visit:
+        // stat every file and skip nothing. (Resume used to serve Refresh too.
+        // The epoch outlives sessions, so a tree verified once was never
+        // looked at again and Refresh silently did nothing.)
+        Files,
+    };
+    void verifyTree(const QString& path, Verify mode = Verify::Resume)
     {
         if (scopeFor(path) == 2)
             return;
@@ -831,10 +855,10 @@ public:
             QList<Node> children;
             qsizetype next = 0;
             bool listed = false;
+            bool exhausted = false;
         };
         std::vector<Frame> stack;
-        const auto push = [&](const QString& currentPath) {
-            Node root = lookup(currentPath);
+        const auto push = [&](const QString& currentPath, Node root) {
             struct stat info { };
             const int fd = ::open(QFile::encodeName(currentPath).constData(),
                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -846,33 +870,37 @@ public:
             }
             watch(currentPath, info);
             const bool changed = root.modified != stamp(info.st_mtim) || root.changed != stamp(info.st_ctim);
-            if (!changed && verifiedThisEpoch(root)) {
+            if (!changed && mode == Verify::Resume && verifiedThisEpoch(root)) {
                 ::close(fd); // already verified in this verification epoch
                 return;
             }
             if (changed) {
                 scan(currentPath, false);
-                root = lookup(currentPath);
+                root = node(root.id);
             }
             stack.push_back({ currentPath, root, fd, 0, { }, 0, changed });
         };
-        push(path);
+        push(path, lookup(path));
         try {
             while (!stack.empty()) {
                 checkpoint();
                 auto& frame = stack.back();
                 if (frame.next >= frame.children.size()) {
                     frame.children.clear(); frame.next = 0;
-                    auto rows = sql(QString("SELECT %1 FROM entries WHERE parent=? AND id>? ORDER BY id LIMIT 64").arg(columns),
-                        { frame.root.id, frame.cursor });
-                    while (rows.next()) frame.children.push_back(read(rows));
-                    rows.finish();
+                    if (!frame.exhausted) {
+                        exec(childBatch, { frame.root.id, frame.cursor });
+                        while (childBatch.next()) frame.children.push_back(read(childBatch));
+                        childBatch.finish();
+                        frame.exhausted = frame.children.size() < 64; // no further batch to ask for
+                    }
                     if (frame.children.isEmpty()) {
                         struct stat info { };
                         if (::fstat(frame.fd, &info) == 0
                             && (frame.root.modified != stamp(info.st_mtim) || frame.root.changed != stamp(info.st_ctim)))
                             result.changedDirectories.push_back(frame.path);
-                        sql("UPDATE entries SET verified=? WHERE id=?", { treeMarker(), frame.root.id });
+                        // Repeated visits within a session leave the record alone.
+                        if (frame.root.verified != treeMarker())
+                            sql("UPDATE entries SET verified=? WHERE id=?", { treeMarker(), frame.root.id });
                         ::close(frame.fd);
                         stack.pop_back();
                         continue;
@@ -882,7 +910,7 @@ public:
                 const Node child = frame.children.at(frame.next++);
                 if (child.kind == 1) {
                     const QString childPath = QDir(frame.path).filePath(child.name);
-                    if (childPath != ownDirectory && !child.scope) push(childPath);
+                    if (childPath != ownDirectory && !child.scope) push(childPath, child);
                     continue;
                 }
                 if (frame.listed || child.kind != 2)
@@ -901,6 +929,111 @@ public:
             // Keep finished subtrees when navigation interrupts verification;
             // the next attempt skips them. (A nested scan may already have
             // committed; a second commit is then a harmless no-op.)
+            if (work.cancelled->load(std::memory_order_relaxed) && db.isOpen())
+                db.commit();
+            throw;
+        }
+    }
+    // Compares a cached tree with the disk by its directories alone: one stat
+    // per cached directory and a listing for each one whose timestamps moved.
+    // Creating, deleting or renaming an entry always changes the timestamps of
+    // its directory, at any depth, so this finds every such change made behind
+    // our back (a shell, another file manager, a build) without touching a
+    // single file. Only sizes changed in place stay approximate until Refresh.
+    void compareDirectories(const QString& path)
+    {
+        if (scopeFor(path) == 2)
+            return;
+        const Node root = lookup(path);
+        if (!root.id || !root.known) {
+            scan(path, true);
+            return;
+        }
+        struct Pending {
+            qint64 id;
+            QString path;
+        };
+        struct Changed {
+            QString path;
+            bool rebuild;
+        };
+        // Only directories that have subdirectories wait here, depth first.
+        std::vector<Pending> pending;
+        std::vector<Changed> changed;
+        // Returns whether the subdirectories of this one remain to be compared.
+        const auto compare = [&](const Node& n, const QString& current) {
+            const QByteArray native = QFile::encodeName(current);
+            struct stat info { };
+            ++result.directoryStats;
+            if (directoryMetadataAt(AT_FDCWD, native.constData(), &info) != 0 || !S_ISDIR(info.st_mode))
+                return false; // gone or replaced: its parent changed as well and lists it
+            if (!n.known || n.device != device(info) || n.inode != inode(info)) {
+                // Unreadable directories stay unknown; asking again learns nothing.
+                if (n.known || ::access(native.constData(), R_OK | X_OK) == 0)
+                    changed.push_back({ current, true });
+                return false; // rebuilt as a whole
+            }
+            if (n.modified != stamp(info.st_mtim) || n.changed != stamp(info.st_ctim))
+                changed.push_back({ current, false });
+            return n.totals.folders > 0;
+        };
+        // Listings run between statements, never while one is being read.
+        const auto apply = [&] {
+            for (const auto& entry : changed) {
+                checkpoint();
+                scan(entry.path, entry.rebuild);
+            }
+            changed.clear();
+        };
+        try {
+            if (compare(root, path))
+                pending.push_back({ root.id, path });
+            apply();
+            QHash<qint64, QString> parents;
+            QVariantList ids;
+            while (!pending.empty()) {
+                parents.clear();
+                ids.clear();
+                while (!pending.empty() && ids.size() < kDirectoryBatch) {
+                    ids.push_back(pending.back().id);
+                    parents.insert(pending.back().id, std::move(pending.back().path));
+                    pending.pop_back();
+                }
+                while (ids.size() < kDirectoryBatch)
+                    ids.push_back(QVariant(QMetaType::fromType<qint64>())); // NULL matches no parent
+                exec(directoryBatch, ids);
+                while (directoryBatch.next()) {
+                    checkpoint();
+                    Node child;
+                    child.id = directoryBatch.value(0).toLongLong();
+                    child.parent = directoryBatch.value(1).toLongLong();
+                    child.name = directoryBatch.value(2).toString();
+                    child.kind = 1;
+                    child.totals.folders = directoryBatch.value(3).toLongLong();
+                    child.known = directoryBatch.value(4).toBool();
+                    child.device = directoryBatch.value(5).toString();
+                    child.inode = directoryBatch.value(6).toString();
+                    child.modified = directoryBatch.value(7).toLongLong();
+                    child.changed = directoryBatch.value(8).toLongLong();
+                    child.scope = directoryBatch.value(9).toInt();
+                    if (child.scope)
+                        continue; // mounted and virtual filesystems are accounted for on their own
+                    const auto parent = parents.constFind(child.parent);
+                    if (parent == parents.cend())
+                        continue;
+                    const QString childPath = (parent->endsWith(QLatin1Char('/')) ? *parent : *parent + QLatin1Char('/'))
+                        + child.name;
+                    if (childPath == ownDirectory)
+                        continue;
+                    if (compare(child, childPath))
+                        pending.push_back({ child.id, childPath });
+                }
+                directoryBatch.finish();
+                apply();
+            }
+        } catch (...) {
+            directoryBatch.finish();
+            // Keep the listings already applied when navigation interrupts.
             if (work.cancelled->load(std::memory_order_relaxed) && db.isOpen())
                 db.commit();
             throw;
@@ -985,10 +1118,29 @@ public:
         // Hard-link writes change every indexed directory entry referring to
         // this inode, including peers outside the directory that notified us.
         if (next.kind == 2)
-            updatePeers(next);
+            updatePeers(next, info);
     }
-    void updatePeers(const Node& next)
+    QString pathOf(qint64 id)
     {
+        QStringList names;
+        for (int depth = 0; id > 1 && depth < 4096; ++depth) {
+            const Node n = node(id);
+            if (!n.id)
+                return { };
+            names.prepend(n.name);
+            id = n.parent;
+        }
+        return id == 1 ? QLatin1Char('/') + names.join(QLatin1Char('/')) : QString();
+    }
+    void updatePeers(const Node& next, const struct stat& info)
+    {
+        // A file with one link has no other name. Inode numbers are reused as
+        // soon as a file is deleted, so a record of a file removed behind our
+        // back often carries the number of a file created later; treating it
+        // as a hard link copied the new file's size into it (a deleted script
+        // was listed with the 18 GiB of an unrelated disk image).
+        if (info.st_nlink < 2)
+            return;
         auto peers = sql(
             QString("SELECT %1 FROM entries WHERE kind=2 AND device=? AND inode=? AND id<>?").arg(columns),
             { next.device, next.inode, next.id });
@@ -1000,6 +1152,13 @@ public:
         }
         peers.finish();
         for (const auto& peer : changed) {
+            // The same inode number is not proof either: the recorded name
+            // must still lead to this very file.
+            struct stat current { };
+            const QString peerPath = pathOf(peer.id);
+            if (peerPath.isEmpty() || ::lstat(QFile::encodeName(peerPath).constData(), &current) != 0
+                || current.st_dev != info.st_dev || current.st_ino != info.st_ino)
+                continue;
             sql("UPDATE entries SET bytes=?,mtime=?,ctime=? WHERE id=?",
                 { next.totals.bytes, next.modified, next.changed, peer.id });
             if (!peer.scope) propagate(peer.parent, { next.totals.bytes - peer.totals.bytes, 0, 0, 0 });
@@ -1224,26 +1383,46 @@ public:
                 { path, root.id, QStorageInfo(actual).rootPath() });
             const bool force = !work.backgroundWarmup && (work.verify.contains(path) || needsVerification(path));
             const bool needsScan = !root.known || force;
+            const bool reconcile = !needsScan && !work.backgroundWarmup && work.reconcile.contains(path);
             auto watched = sql("SELECT watch_session FROM roots WHERE path=?", { path });
             const bool needsWatches = !watched.next() || watched.value(0).toString() != work.session;
             watched.finish();
-            if ((needsScan || needsWatches) && work.peek.contains(path)) {
+            const bool covered = std::any_of(scanned.cbegin(), scanned.cend(), [&](const auto& parent) {
+                return within(actual, parent);
+            });
+            if ((needsScan || needsWatches || reconcile) && work.peek.contains(path)) {
                 result.recheck.push_back(path);
                 if (force) result.verifyAgain.push_back(path);
             }
-            else if (needsScan && std::none_of(scanned.cbegin(), scanned.cend(), [&](const auto& parent) {
-                         return within(actual, parent);
-                     })) {
+            else if (reconcile) {
+                // A cached total is trusted only as far as the last look at
+                // its tree. Small trees are checked file by file; large ones
+                // by their directories, which costs one stat per folder.
+                const auto started = wallTime();
+                if (!covered) {
+                    if (root.totals.files <= work.exactFiles) verifyTree(actual, Verify::Files);
+                    else compareDirectories(actual);
+                    scanned.push_back(actual);
+                }
+                result.reconciled.insert(path, wallTime() - started);
+                if (needsWatches)
+                    sql("UPDATE roots SET watch_session=? WHERE path=?", { work.session, path });
+            }
+            else if (needsScan && !covered) {
                 // An incomplete root (e.g. a scan interrupted by navigation)
                 // only needs its missing parts: unchanged complete subtrees from
                 // earlier sessions are reused. Forced verification stats all.
                 reuseCached = !force;
                 maintenance = work.backgroundWarmup || (force && !work.verify.contains(path));
-                if (root.known) verifyTree(actual);
+                const auto started = wallTime();
+                if (root.known) verifyTree(actual, work.verify.contains(path) ? Verify::Files : Verify::Resume);
                 else scan(actual, true);
                 reuseCached = true;
                 maintenance = false;
                 scanned.push_back(actual);
+                // A fresh scan or full verification is a comparison as well.
+                if (work.reconcile.contains(path))
+                    result.reconciled.insert(path, wallTime() - started);
                 if (work.backgroundWarmup) {
                     // Reusing a cached subtree is not a full validation of it.
                     // Keep lost-event invalidations for a later visible reader.
@@ -1349,7 +1528,7 @@ public:
                     const auto old = child(parent.id, QFileInfo(path).fileName());
                     n = upsert(parent.id, QFileInfo(path).fileName(), info, false, &old);
                     propagate(parent.id, n.contribution() - old.contribution());
-                    updatePeers(n);
+                    updatePeers(n, info);
                     ++result.fileStats;
                 } else
                     continue;
@@ -1395,6 +1574,7 @@ public:
     {
         byId = QSqlQuery(); byName = QSqlQuery(); insert = QSqlQuery(); update = QSqlQuery();
         childTotals = QSqlQuery(); saveTotals = QSqlQuery(); anyChild = QSqlQuery();
+        childBatch = QSqlQuery(); directoryBatch = QSqlQuery();
         bulkInserts.clear();
         db.close();
     }
@@ -1454,7 +1634,7 @@ public:
     QString connection, ownDirectory, epoch;
     QSqlDatabase db;
     QSqlQuery byId, byName, insert, update;
-    QSqlQuery childTotals, saveTotals, anyChild;
+    QSqlQuery childTotals, saveTotals, anyChild, childBatch, directoryBatch;
     std::map<int, QSqlQuery> bulkInserts;
     QVariantList pendingLeaves; // At most 64 rows; no per-tree metadata retained in memory.
     QHash<QString, QString> canonical;
@@ -1466,6 +1646,7 @@ public:
     // sessions (identity, mtime and ctime match). Explicit verification
     // (Refresh, lost events) leaves this off and stats every file instead.
     bool reuseCached = true;
+    static constexpr int kDirectoryBatch = 64;
     QString verificationEpoch;
     // The unattended startup fill of "/" runs at roughly an eighth of one
     // core, other work nobody is looking at (re-verification after lost

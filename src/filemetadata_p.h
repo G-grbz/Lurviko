@@ -13,7 +13,7 @@ inline int directoryMetadataAt(int fd, const char* name, struct stat* out, bool 
     if (useStatx) {
         struct statx sx {};
         const unsigned mask = minimal ? STATX_TYPE | STATX_SIZE
-            : STATX_TYPE | STATX_MODE | STATX_SIZE | STATX_INO | STATX_MTIME | STATX_CTIME;
+            : STATX_TYPE | STATX_MODE | STATX_SIZE | STATX_INO | STATX_MTIME | STATX_CTIME | STATX_NLINK;
         // Blocks are requested but optional: a filesystem that cannot report
         // them leaves st_blocks at 0, which directorySizeFileBytes() treats
         // as "unknown" and falls back to the logical size.
@@ -21,6 +21,7 @@ inline int directoryMetadataAt(int fd, const char* name, struct stat* out, bool 
                 && (sx.stx_mask & mask) == mask) {
             *out = {};
             out->st_mode = sx.stx_mode; out->st_size = sx.stx_size; out->st_ino = sx.stx_ino;
+            if (sx.stx_mask & STATX_NLINK) out->st_nlink = sx.stx_nlink;
             if (sx.stx_mask & STATX_BLOCKS) out->st_blocks = static_cast<blkcnt_t>(sx.stx_blocks);
             out->st_dev = makedev(sx.stx_dev_major, sx.stx_dev_minor);
             out->st_mtim = {sx.stx_mtime.tv_sec, sx.stx_mtime.tv_nsec};

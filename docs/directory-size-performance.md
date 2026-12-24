@@ -40,9 +40,10 @@ entire home directory or of the running desktop application.
 The first startup fills missing totals beneath `/` in the background, excluding
 other mounted and virtual filesystems. Later startups reuse an existing root
 total instead of validating every cached file. The service does not restore
-thousands of descendant watches. Navigating to a cached directory performs an
-on-demand directory metadata check; a full recursive verification requires
-invalidation or explicit Refresh. No timer periodically scans size trees while idle.
+thousands of descendant watches. Navigating to a cached directory compares its
+cached tree with the disk (see "External changes below the visible directory");
+a full file-by-file verification of a large tree requires invalidation or
+explicit Refresh. No timer periodically scans size trees while idle.
 
 Directory watches are nonrecursive, shared between owners, limited to 64 requested
 paths per owner and 256 distinct paths overall, and removed when no longer needed.
@@ -148,9 +149,11 @@ whole-application profiling limitations below still apply.
 ## Limits
 
 - Invisible deep descendants are deliberately not continuously watched. Their
-  external changes can remain approximate until a relevant index/listing event,
-  an application operation, on-demand invalidation or explicit Refresh. Cached
-  results are not presented as guaranteed current when coverage is incomplete.
+  external changes are picked up when a reader opens or returns to an enclosing
+  directory, or when the window regains focus (see the last section); sizes
+  changed in place inside a tree of more than 50,000 files remain approximate
+  until explicit Refresh. Cached results are not presented as guaranteed
+  current when coverage is incomplete.
 - Category background monitoring likewise receives visible-directory events;
   changes made exclusively in unmonitored deep directories may require category
   Refresh. Existing initial/category scans are not size-service polling.
@@ -274,3 +277,84 @@ actual new application, not a universal idle guarantee or a controlled hardware
 benchmark. Startup work initially consumed more CPU before it completed.
 Earlier isolated measurements must not be treated as measurements of the old
 installed process.
+
+## Follow-up: external changes below the visible directory
+
+Reported on 24 December 2026: the footer showed 27.44 GB for a folder that
+`du` measured at 6.1 GB, and 254.19 GB for one of 37.9 GB. A read-only
+comparison of the live cache with the disk found three independent causes.
+
+1. **Deep external changes were never looked at.** Only the visible directory
+   is watched. A cached, "known" root was answered from the database, and a
+   subtree was reused whenever the timestamps of its top directory matched.
+   Files deleted or created several levels down by another program (a shell,
+   another file manager, a build) change only their own directory, so they
+   stayed in the totals indefinitely. The larger folder still counted dozens of
+   deleted 2.5 GiB disk images.
+2. **Refresh skipped trees it had verified before.** `verifyTree()` skips a
+   directory whose timestamps are unchanged and which was verified in the
+   current verification epoch. The epoch only changes on a global invalidation
+   and survives restarts, so in practice every tree verified once was skipped
+   by every later explicit Refresh.
+3. **Reused inode numbers were treated as hard links.** After updating a file,
+   the store copied its size to every record with the same device and inode.
+   ext4 reuses the inode number of a deleted file at once, so the stale record
+   of a deleted file inherited the size of an unrelated new one: a deleted
+   shell script was listed with the 17.9 GiB of a disk image.
+
+Changes:
+
+- A visible reader opening or returning to a directory (`request()`, a new
+  `retain()`), and the window regaining focus (`revalidateVisible()`), ask for
+  the cached tree to be compared with the disk. Trees of up to 50,000 cached
+  files are verified file by file. Larger trees are compared by their
+  directories only (`compareDirectories()`): one `statx` per cached directory,
+  read 64 parent directories per SQL statement through the existing partial
+  index, and a non-recursive listing of each directory whose timestamps moved.
+  Creating, deleting or renaming an entry always changes its directory's
+  timestamps, so this finds every such change at any depth without touching a
+  file. Nothing is written for unchanged directories.
+- The interval between two comparisons of one root is at least 5 seconds and
+  at least 30 times the measured duration of the last one, so the work is
+  bounded to a few percent of one core however often a folder is revisited.
+  The work is cancellable and throttled like any other visible request, and a
+  cancelled comparison keeps the listings it already applied.
+- Explicit Refresh verifies every file and skips nothing. Resuming an
+  interrupted verification by epoch remains for lost-event recovery only.
+- A size is copied to other records of the same inode only if the file has
+  more than one link and the recorded name still leads to that very inode.
+- Prepared statements are forward-only. Qt otherwise caches every fetched row,
+  which cost more than the queries themselves.
+
+Measurements on the reporting machine, against a copy of its 1.6 GB cache
+(6.4 million entries), NVMe/ext4, warm metadata, otherwise idle. Single runs.
+
+| Tree | Before | After | `du` |
+| --- | --- | --- | --- |
+| 20,204 directories, 273,046 files | 27.30 GiB | 5.45 GiB | 5.45 GiB apparent, 6.16 GiB on disk |
+| 11,977 directories, 77,381 files | 254.19 GiB | 37.81 GiB | 38.05 GiB on disk (sparse images) |
+| Home, 455,524 directories, 4.9 million files | 773.5 GiB | 461.7 GiB | not measured |
+
+| Comparison of an unchanged tree | Unthrottled wall time |
+| --- | --- |
+| 20,204 directories (directories only) | about 0.15 s |
+| 77,381 files in 11,977 directories (file by file) | about 0.73 s |
+| 455,524 directories (directories only) | 3.75 s, 3.6 CPU seconds |
+
+The first comparison of the home directory after the fix listed 49,083 changed
+directories and took 70 s unthrottled while a build was running; that is a
+one-time catch-up. A visible, non-foreground request runs at about half speed
+(11.5 s for the home directory, including the listing of one changed directory
+holding 60,000 files). These figures are not a benchmark of cold metadata,
+hard disks or network filesystems, where one `stat` per directory can be far
+slower; the cost-proportional interval is what bounds the work there.
+
+Remaining difference from `du`: totals are logical sizes (allocated size for
+sparse files), not allocated blocks, so a tree of many small files reads lower
+than `du` without `--apparent-size`.
+
+The size suite has 49 checks. New ones cover deep external deletion, creation
+and replacement found by both comparisons with their listing and stat counts,
+Refresh on an already verified tree, stale records with a reused inode number,
+and the rate-limited comparison on focus return and on a new reader. The
+Refresh and inode cases fail against the previous store.

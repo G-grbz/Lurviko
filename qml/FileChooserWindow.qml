@@ -23,8 +23,50 @@ ApplicationWindow {
     readonly property bool localFolder: folderUrl.startsWith("file:")
     property var choiceValues: ({})
     property var pendingUris: []
-    // The active filter; returned to the caller as current_filter.
+    // The active filter, an index into filterList. One of the caller's own
+    // filters is returned to it as current_filter.
     property int filterIndex: -1
+    // What the type box offers: the caller's filters first, then "All files"
+    // and the common kinds of file. Applications often name one or two types
+    // or none at all, which left no way to see the other files of a folder
+    // (or, with no filters, no type box). The added entries only narrow what
+    // the dialog lists; they are never reported back as the caller's filter.
+    readonly property int callerFilterCount: request ? request.filters.length : 0
+    readonly property var filterList: {
+        if (!request || request.directory)
+            return []
+        const filters = request.filters.map(function(filter) {
+            return {label: String(filter.label), globs: filter.globs, mimes: filter.mimes, added: false}
+        })
+        const known = {}
+        let everything = false
+        for (let i = 0; i < filters.length; ++i) {
+            known[filters[i].label.replace(/\s*\(.*\)\s*$/, "").trim().toLowerCase()] = true
+            if (filters[i].globs.some(function(glob) { return String(glob) === "*" || String(glob) === "*.*" })
+                    || filters[i].mimes.some(function(mime) { return String(mime) === "*/*" || String(mime) === "*" }))
+                everything = true
+        }
+        const extra = [
+            {tr: "Resimler", en: "Images", globs: [], mimes: ["image/*"]},
+            {tr: "Videolar", en: "Videos", globs: [], mimes: ["video/*"]},
+            {tr: "Ses dosyaları", en: "Audio files", globs: [], mimes: ["audio/*"]},
+            {tr: "Belgeler", en: "Documents",
+             globs: ["*.pdf", "*.doc", "*.docx", "*.odt", "*.rtf", "*.xls", "*.xlsx", "*.ods", "*.csv",
+                     "*.ppt", "*.pptx", "*.odp", "*.epub", "*.md"], mimes: []},
+            {tr: "Metin dosyaları", en: "Text files", globs: [], mimes: ["text/*", "text/plain"]},
+            {tr: "Arşivler", en: "Archives",
+             globs: ["*.zip", "*.7z", "*.rar", "*.tar", "*.gz", "*.tgz", "*.bz2", "*.tbz2", "*.xz", "*.txz",
+                     "*.zst", "*.tzst", "*.lz4", "*.cab", "*.iso"], mimes: []}
+        ]
+        if (!everything)
+            filters.push({label: t("Tüm dosyalar (*)", "All files (*)"), globs: [], mimes: [], added: true})
+        for (let i = 0; i < extra.length; ++i) {
+            if (known[extra[i].tr.toLowerCase()] || known[extra[i].en.toLowerCase()])
+                continue
+            filters.push({label: t(extra[i].tr, extra[i].en), globs: extra[i].globs, mimes: extra[i].mimes, added: true})
+        }
+        return filters
+    }
     // Folder history of this dialog for Back/Forward (toolbar, mouse side
     // buttons, Alt+Left/Right). The main window keeps history per tab in
     // BrowsePage, which a picker does not have.
@@ -178,7 +220,8 @@ ApplicationWindow {
         for (let i = 0; i < choices.length; ++i)
             values[choices[i].id] = String(choices[i].value || "")
         choiceValues = values
-        applyFilter(request ? request.currentFilter : -1)
+        // The caller's current filter, or everything when it named none.
+        applyFilter(request && request.currentFilter >= 0 ? request.currentFilter : callerFilterCount)
         if (saving && request) {
             nameField.text = mode === "save" ? String(request.currentName || "") : ""
             const dot = nameField.text.lastIndexOf(".")
@@ -188,7 +231,7 @@ ApplicationWindow {
     }
 
     function applyFilter(index) {
-        const filters = request ? request.filters : []
+        const filters = filterList
         const filter = index >= 0 && index < filters.length ? filters[index] : null
         filterIndex = filter ? index : -1
         pane.pickerNameFilters = filter ? filter.globs : []
@@ -210,7 +253,9 @@ ApplicationWindow {
     // other file dialogs ("photo.png" -> "photo.jpg").
     function selectFilter(index) {
         applyFilter(index)
-        if (mode !== "save")
+        // The types added by this dialog only change what is listed: the
+        // application decides which formats it can write.
+        if (mode !== "save" || index < 0 || index >= callerFilterCount)
             return
         const filter = request.filters[index]
         const extension = extensionOf(filter)
@@ -232,7 +277,7 @@ ApplicationWindow {
             return
         chooserSettings.width = chooser.width
         chooserSettings.height = chooser.height
-        request.accept(uris, choiceValues, filterIndex, folderUrl)
+        request.accept(uris, choiceValues, filterIndex < callerFilterCount ? filterIndex : -1, folderUrl)
     }
 
     function confirmOverwrite(uris) {
@@ -546,9 +591,9 @@ ApplicationWindow {
                         GComboBox {
                             id: filterBox
                             objectName: "fileChooserFilter"
-                            visible: chooser.request && chooser.request.filters.length > 0
+                            visible: chooser.filterList.length > 0
                             Layout.preferredWidth: 260
-                            model: chooser.request ? chooser.request.filters.map(function(filter) { return filter.label }) : []
+                            model: chooser.filterList.map(function(filter) { return filter.label })
                             currentIndex: chooser.filterIndex
                             onActivated: function(index) { chooser.selectFilter(index) }
                         }

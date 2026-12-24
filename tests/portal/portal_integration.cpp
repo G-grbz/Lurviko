@@ -132,6 +132,24 @@ static void select(QQuickWindow *window, const QString &path, bool add = false) 
     invoke(pane, "selectIndex", {row, int(add ? Qt::ControlModifier : Qt::NoModifier)});
 }
 static QString url(const QString &path) { return QUrl::fromLocalFile(path).toString(); }
+// Labels offered by the type box, in order.
+static QStringList typeLabels(QQuickWindow *window) {
+    QObject *box = child(window, "fileChooserFilter");
+    QStringList labels;
+    for (int i = 0; i < box->property("count").toInt(); ++i) {
+        QString label;
+        require(QMetaObject::invokeMethod(box, "textAt", Q_RETURN_ARG(QString, label), Q_ARG(int, i)), "textAt");
+        labels << label;
+    }
+    return labels;
+}
+// Position of a type the dialog adds itself; its label follows the system language.
+static int typeIndex(const QStringList &labels, const QString &english, const QString &turkish) {
+    for (int i = 0; i < labels.size(); ++i)
+        if (labels.at(i).startsWith(english) || labels.at(i).startsWith(turkish))
+            return i;
+    return -1;
+}
 
 int main(int argc, char **argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -176,6 +194,19 @@ int main(int argc, char **argv) {
             "the current MIME filter lists text files and folders only");
     if (qEnvironmentVariableIsSet("LURVIKO_PORTAL_SHOT"))
         window->grabWindow().save(qEnvironmentVariable("LURVIKO_PORTAL_SHOT"));
+    // The caller's types come first; "All files" and the common kinds follow.
+    // A kind the caller already offers ("Images") is not listed twice.
+    const QStringList offered = typeLabels(window);
+    require(offered.size() >= 4 && offered.at(0) == "Images" && offered.at(1) == "Text"
+            && typeIndex(offered, "All files", "Tüm dosyalar") == 2
+            && offered.count("Images") == 1 && !offered.contains("Resimler")
+            && typeIndex(offered, "Videos", "Videolar") > 2 && typeIndex(offered, "Archives", "Arşivler") > 2,
+            "the type box adds All files and common types after the caller's filters");
+    require(child(window, "fileChooserFilter")->property("currentIndex").toInt() == 1,
+            "the caller's current filter stays selected");
+    invoke(window, "applyFilter", {2});
+    require(until([&] { return listed(model, {"a.png", "b.txt", "c.PNG", "existing.txt", "sub"}); }),
+            "All files lists everything although the caller only named two types");
     invoke(window, "applyFilter", {0});
     require(until([&] { return listed(model, {"a.png", "c.PNG", "sub"}); }),
             "glob filters match case-insensitively");
@@ -199,13 +230,49 @@ int main(int argc, char **argv) {
     model = directoryOf(window);
     require(until([&] { return listed(model, {"a.png", "b.txt", "c.PNG", "existing.txt", "sub"}); }),
             "no filter lists everything");
+    // An application that names no types still gets a type box.
+    const QStringList defaults = typeLabels(window);
+    require(child(window, "fileChooserFilter")->property("visible").toBool() && defaults.size() >= 5
+            && typeIndex(defaults, "All files", "Tüm dosyalar") == 0
+            && typeIndex(defaults, "Images", "Resimler") > 0 && typeIndex(defaults, "Documents", "Belgeler") > 0,
+            "without caller filters the type box offers All files and common types");
+    require(child(window, "fileChooserFilter")->property("currentIndex").toInt() == 0, "All files is the default");
+    invoke(window, "applyFilter", {typeIndex(defaults, "Images", "Resimler")});
+    require(until([&] { return listed(model, {"a.png", "c.PNG", "sub"}); }), "an added type narrows the list");
+    invoke(window, "applyFilter", {0});
+    require(until([&] { return listed(model, {"a.png", "b.txt", "c.PNG", "existing.txt", "sub"}); }),
+            "All files shows every file again");
     invoke(child(window, "fileChooserPane"), "openItem", {url(files + "/sub"), true, "sub", "inode/directory"});
     require(until([&] { return listed(model, {"inner.txt"}); }), "activating a folder enters it");
     invoke(child(window, "fileChooserPane"), "openItem", {url(files + "/sub/inner.txt"), false, "inner.txt", "text/plain"});
     result = reply(open);
     require(responseOf(result) == 0 && urisOf(result) == QStringList({url(files + "/sub/inner.txt")}),
             "activating a file chooses it instead of opening it");
+    require(!resultsOf(result).contains("current_filter"),
+            "a type added by the dialog is not reported as the caller's filter");
     std::puts("PASS: folder activation navigates, file activation chooses");
+
+    // An application that offers its own catch-all type does not get a second
+    // one, and its first type still applies when it names no current filter.
+    const QList<PortalFilter> withEverything = {{"Pictures", {{0, "*.png"}}}, {"Everything", {{0, "*"}}}};
+    open = call("OpenFile", {{"filters", QVariant::fromValue(withEverything)}, {"current_folder", pathBytes(files)}});
+    window = nextWindow();
+    model = directoryOf(window);
+    const QStringList own = typeLabels(window);
+    require(own.size() >= 3 && own.at(0) == "Pictures" && own.at(1) == "Everything"
+            && typeIndex(own, "All files", "Tüm dosyalar") < 0 && typeIndex(own, "Videos", "Videolar") > 1,
+            "a caller's own catch-all type is not duplicated");
+    require(child(window, "fileChooserFilter")->property("currentIndex").toInt() == 0
+            && until([&] { return listed(model, {"a.png", "c.PNG", "sub"}); }),
+            "without a current filter the caller's first type applies");
+    invoke(window, "applyFilter", {1});
+    require(until([&] { return listed(model, {"a.png", "b.txt", "c.PNG", "existing.txt", "sub"}); }),
+            "the caller's catch-all type lists everything");
+    QPointer<QQuickWindow> dismissed = window;
+    window->close();
+    result = reply(open);
+    require(responseOf(result) == 1 && until([&] { return dismissed.isNull(); }), "the picker closes");
+    std::puts("PASS: caller's catch-all type and default filter");
 
     // The command bar's eye button shows hidden files (shared preference).
     touch(files + "/.secret");
@@ -285,6 +352,16 @@ int main(int argc, char **argv) {
     invoke(window, "selectFilter", {1});
     require(child(window, "fileChooserName")->property("text").toString() == "photo.jpeg",
             "a name already matching the type is kept");
+    // Types added by the dialog only change what is listed while saving.
+    const QStringList saveTypes = typeLabels(window);
+    require(saveTypes.size() >= 5 && saveTypes.at(0) == "PNG" && saveTypes.at(1) == "JPEG"
+            && typeIndex(saveTypes, "All files", "Tüm dosyalar") == 2
+            && typeIndex(saveTypes, "Archives", "Arşivler") > 2,
+            "the save dialog offers more types than the caller's two");
+    invoke(window, "selectFilter", {typeIndex(saveTypes, "Archives", "Arşivler")});
+    require(child(window, "fileChooserName")->property("text").toString() == "photo.jpeg",
+            "an added type never changes the name being saved");
+    invoke(window, "selectFilter", {1});
     invoke(window, "acceptCurrent");
     result = reply(save);
     require(urisOf(result) == QStringList({url(files + "/photo.jpeg")})

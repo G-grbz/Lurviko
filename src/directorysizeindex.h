@@ -45,6 +45,9 @@ public:
     void observeMove(const QString& source, const QString& destination);
     void verifyAll();
     void invalidateAllCached();
+    // Compare the cached trees of the directories on screen with the disk
+    // again (rate-limited); for moments such as the window regaining focus.
+    void revalidateVisible();
     int activeWatchCount() const;
     quint64 inspectSelection(const QStringList& paths);
     void cancelSelection(quint64 request);

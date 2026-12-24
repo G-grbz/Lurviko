@@ -491,6 +491,7 @@ Item {
                                 GTextField {
                                     id: renameField
                                     objectName: "categoryGroupedRenameField"
+                                    keepArrowKeys: true
                                     text: String(cell.modelData.name || "")
                                     anchors.fill: parent
                                     visible: root.inlineRenameUrl === String(cell.modelData.itemUrl || "")

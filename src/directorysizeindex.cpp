@@ -3,6 +3,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -55,6 +56,11 @@ struct DirectorySizeIndex::Private {
     QHash<QObject*, QMetaObject::Connection> transfers;
     std::shared_ptr<std::atomic_bool> ioBusy = std::make_shared<std::atomic_bool>(false);
     QSet<QString> paths, directories, verify, unloaded;
+    // Visible roots whose cached tree is due for a comparison with the disk,
+    // and when each was last compared and how long that took (ms).
+    QSet<QString> reconcile;
+    QHash<QString, QPair<qint64, qint64>> reconciled;
+    QElapsedTimer clock;
     QSet<QString> invalidatedPaths;
     QSet<QString> uncertainRoots;
     QList<QPair<QString, QString>> moves;
@@ -115,6 +121,19 @@ struct DirectorySizeIndex::Private {
         else
             invalidateAll = true;
     }
+    // Only the visible directory itself is watched, so a change made deeper
+    // in its tree by another program sends no event. Opening or returning to
+    // a directory therefore compares its cached tree with the disk. The gap
+    // between two comparisons grows with their measured cost: a small folder
+    // is checked on every visit, while a home directory with hundreds of
+    // thousands of folders spends at most a few percent of one core on it.
+    void scheduleReconcile(const QString& path)
+    {
+        const auto last = reconciled.constFind(path);
+        if (last != reconciled.cend() && clock.elapsed() - last->first < qMax<qint64>(5000, last->second * 30))
+            return;
+        reconcile.insert(path);
+    }
     bool touches(const QString& path, const DirectorySizeSnapshot& s) const
     {
         const auto root = s.canonicalPath.isEmpty() ? s.path : s.canonicalPath;
@@ -149,6 +168,7 @@ DirectorySizeIndex::DirectorySizeIndex(const QString& path, QObject* parent, int
     : QObject(parent)
     , d(new Private)
 {
+    d->clock.start();
     d->watches->limit = qBound(0, directoryWatchLimit, 256);
     d->databasePath = path.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::CacheLocation)
             + QStringLiteral("/directory-size-index/v1.sqlite")
@@ -229,7 +249,7 @@ void DirectorySizeIndex::retain(QObject* consumer, const QString& value)
     d->consumerConnections[consumer]
         = connect(consumer, &QObject::destroyed, this, [this, consumer] { release(consumer); });
     if (!alreadyNeeded && d->snapshots.value(path).available) {
-        d->paths.insert(path); d->pending = true;
+        d->paths.insert(path); d->scheduleReconcile(path); d->pending = true;
         if (!d->watcher) d->debounce.start(200);
     }
 }
@@ -239,6 +259,7 @@ void DirectorySizeIndex::release(QObject* consumer)
     disconnect(d->consumerConnections.take(consumer));
     if (!path.isEmpty() && !d->consumers.values().contains(path)) {
         d->verify.remove(path); d->unloaded.remove(path); d->peekPaths.remove(path);
+        d->reconcile.remove(path);
         auto it = d->snapshots.find(path);
         if (it != d->snapshots.end()) {
             d->uncertainRoots.insert(path);
@@ -354,6 +375,7 @@ bool DirectorySizeIndex::request(const QString& value, bool force)
                 return false;
             d->used.remove(oldest.key());
             d->uncertainRoots.remove(oldest.key());
+            d->reconciled.remove(oldest.key());
             d->snapshots.erase(oldest);
         }
         DirectorySizeSnapshot s;
@@ -373,6 +395,8 @@ bool DirectorySizeIndex::request(const QString& value, bool force)
     }
     if (force)
         d->verify.insert(path);
+    else
+        d->scheduleReconcile(path);
     // A visible size request takes the serial writer before startup work.
     // The warmup commits its partial cache before yielding, so this does not
     // discard every completed subtree or restart the whole tree from scratch.
@@ -560,6 +584,20 @@ void DirectorySizeIndex::recoverLostEvents()
     if (d->pending && !d->watcher && !d->debounce.isActive())
         d->debounce.start(200);
 }
+void DirectorySizeIndex::revalidateVisible()
+{
+    // Returning from a terminal or another file manager is the moment their
+    // changes below the visible directories become interesting.
+    const QSet<QString> visible(d->consumers.cbegin(), d->consumers.cend());
+    for (const auto& path : visible) {
+        if (!d->snapshots.value(path).available)
+            continue;
+        d->scheduleReconcile(path);
+        d->pending = d->pending || d->reconcile.contains(path);
+    }
+    if (d->pending && !d->watcher && !d->debounce.isActive())
+        d->debounce.start(200);
+}
 int DirectorySizeIndex::activeWatchCount() const
 {
     QMutexLocker lock(&d->watches->mutex);
@@ -698,7 +736,8 @@ void DirectorySizeIndex::startPending()
     d->invalidateAll = false;
     const auto ownDirectory = QFileInfo(d->databasePath).absolutePath();
     for (auto it = d->snapshots.cbegin(); it != d->snapshots.cend(); ++it) {
-        bool affected = it->calculating || d->verify.contains(it.key()) || d->unloaded.contains(it.key());
+        bool affected = it->calculating || d->verify.contains(it.key()) || d->unloaded.contains(it.key())
+            || d->reconcile.contains(it.key());
         for (const auto& path : d->paths)
             affected = affected || d->touches(path, it.value());
         for (const auto& path : d->directories)
@@ -717,6 +756,9 @@ void DirectorySizeIndex::startPending()
         [this](const auto& a, const auto& b) { return d->used.value(a) > d->used.value(b); });
     work.verify = d->verify.values();
     d->verify.clear();
+    for (const auto& path : std::as_const(d->reconcile))
+        if (work.requested.contains(path)) work.reconcile.push_back(path);
+    d->reconcile.clear();
     work.peek = d->unloaded.values();
     d->unloaded.clear();
     work.paths = d->paths.values();
@@ -801,6 +843,7 @@ void DirectorySizeIndex::startPending()
                 emit snapshotChanged(path);
                 if (d->consumers.values().contains(path)) {
                     d->paths.insert(path);
+                    if (work.reconcile.contains(path)) d->reconcile.insert(path);
                     d->pending = true;
                 }
             }
@@ -822,6 +865,14 @@ void DirectorySizeIndex::startPending()
             d->verify.insert(path);
         if (!result.recheck.isEmpty())
             d->pending = true;
+        for (const auto& path : work.reconcile) {
+            if (!d->snapshots.contains(path))
+                continue;
+            if (result.recheck.contains(path))
+                d->reconcile.insert(path); // answered from the cache first; the comparison follows
+            else if (result.reconciled.contains(path))
+                d->reconciled[path] = { d->clock.elapsed(), result.reconciled.value(path) / 1000000 };
+        }
         const auto keys = d->snapshots.keys();
         for (const auto& key : keys) {
             auto it = d->snapshots.find(key);

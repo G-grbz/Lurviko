@@ -584,13 +584,11 @@ private slots:
         index.retain(this, root);
         index.setWatchedDirectories(this, {root});
         index.request(root);
-        QVERIFY(wait(index, root, 10));
-        QVERIFY(restoredOld);
-        QCOMPARE(index.snapshot(root).state, QString("cached"));
-        // Opening a cached root does not walk every file after each restart.
-        // Explicit Refresh validates changes made while the application was off.
-        index.request(root, true);
+        // The cached total is shown at once and then compared with the disk.
+        // A small tree is checked file by file, so a change made while the
+        // application was off appears without an explicit Refresh.
         QVERIFY(wait(index, root, 23));
+        QVERIFY(restoredOld);
     }
     void cachedDeepChildDoesNotWaitForParentVerification()
     {
@@ -1361,6 +1359,154 @@ private slots:
         QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
         QCOMPARE(result.snapshots.value(root).totals.bytes, 10);
         QCOMPARE(result.fileStats, 0);
+    }
+    void reopeningACachedTreeFindsDeepExternalChanges()
+    {
+        // Only the visible directory is watched. Entries removed or created
+        // deeper in the tree by another program (a shell, another file
+        // manager, a build) used to stay in the cached total forever.
+        QTemporaryDir temp;
+        const auto root = temp.path() + "/project", database = temp.path() + "/cache/index.sqlite";
+        write(root + "/keep", 5);
+        write(root + "/build/run-1/image.raw", 1000);
+        write(root + "/build/run-1/log", 20);
+        write(root + "/build/run-2/image.raw", 3000);
+        write(root + "/src/deep/a/b/c/file", 7);
+        write(root + "/src/replaced/old", 400);
+        auto first = workFor(database, {root}, "first");
+        QCOMPARE(runDirectorySizeWork(first).snapshots.value(root).totals.bytes, 4432);
+
+        QVERIFY(QFile::remove(root + "/build/run-1/image.raw"));          // deleted in a terminal
+        QVERIFY(QDir(root + "/build/run-2").removeRecursively());         // whole run removed
+        write(root + "/src/deep/a/b/c/new", 11);                          // created by a build
+        QVERIFY(QDir(root + "/src/replaced").removeRecursively());        // directory replaced
+        write(root + "/src/replaced/fresh", 2);
+        write(root + "/keep", 6);                                         // changed in place (same directory entry)
+
+        // Without a comparison the cached total is returned unchanged.
+        auto cached = workFor(database, {root}, "second");
+        const auto stale = runDirectorySizeWork(cached);
+        QCOMPARE(stale.snapshots.value(root).totals.bytes, 4432);
+
+        // Large trees compare directory timestamps only: one stat per cached
+        // directory, a listing for each changed one, no stat of other files.
+        auto structure = workFor(database, {root}, "third");
+        structure.reconcile = {root};
+        structure.exactFiles = 0;
+        const auto walked = runDirectorySizeWork(structure);
+        QVERIFY2(walked.error.isEmpty(), qPrintable(walked.error));
+        QVERIFY(walked.reconciled.contains(root));
+        // keep(5, in-place change unseen) + log(20) + file(7) + new(11) + fresh(2)
+        QCOMPARE(walked.snapshots.value(root).totals.bytes, 45);
+        QCOMPARE(walked.snapshots.value(root).totals.files, 5);
+        QVERIFY2(walked.directoryListings <= 5, qPrintable(QString::number(walked.directoryListings)));
+        QVERIFY2(walked.fileStats <= 8, qPrintable(QString::number(walked.fileStats)));
+
+        // An unchanged tree costs directory stats only.
+        auto again = workFor(database, {root}, "fourth");
+        again.reconcile = {root};
+        again.exactFiles = 0;
+        const auto quiet = runDirectorySizeWork(again);
+        QCOMPARE(quiet.directoryListings, 0);
+        QCOMPARE(quiet.fileStats, 0);
+        QVERIFY(quiet.directoryStats >= 8);
+        QCOMPARE(quiet.snapshots.value(root).totals.bytes, 45);
+
+        // Small trees are checked file by file and are exact.
+        auto exact = workFor(database, {root}, "fifth");
+        exact.reconcile = {root};
+        const auto precise = runDirectorySizeWork(exact);
+        QVERIFY2(precise.error.isEmpty(), qPrintable(precise.error));
+        QCOMPARE(precise.snapshots.value(root).totals.bytes, 46);
+        QCOMPARE(precise.directoryListings, 0);
+    }
+    void explicitRefreshVerifiesAnAlreadyVerifiedTree()
+    {
+        // The verification epoch outlives sessions. Refresh used to skip
+        // every directory verified once in it, so it never found anything.
+        QTemporaryDir temp;
+        const auto root = temp.path() + "/files", database = temp.path() + "/cache/index.sqlite";
+        write(root + "/nested/deep/data", 10);
+        write(root + "/top", 1);
+        QCOMPARE(runDirectorySizeWork(workFor(database, {root}, "first")).snapshots.value(root).totals.bytes, 11);
+        auto verify = workFor(database, {root}, "second");
+        verify.verify = {root};
+        QCOMPARE(runDirectorySizeWork(verify).snapshots.value(root).totals.bytes, 11);
+        write(root + "/nested/deep/data", 500); // same entry: no directory timestamp changes
+        auto refresh = workFor(database, {root}, "third");
+        refresh.verify = {root};
+        const auto result = runDirectorySizeWork(refresh);
+        QVERIFY2(result.error.isEmpty(), qPrintable(result.error));
+        QCOMPARE(result.snapshots.value(root).totals.bytes, 501);
+    }
+    void reusedInodeNumbersAreNotHardLinks()
+    {
+        // ext4 hands the inode number of a deleted file to the next new one.
+        // A stale record carrying that number is not another name of the new
+        // file, and must not inherit its size. (A rename the index was not
+        // told about reproduces the same state on any filesystem.)
+        QTemporaryDir temp;
+        const auto root = temp.path() + "/files", database = temp.path() + "/cache/index.sqlite";
+        write(root + "/a/script", 10);
+        QDir().mkpath(root + "/b");
+        write(root + "/a/linked", 30);
+        QCOMPARE(::link(QFile::encodeName(root + "/a/linked").constData(),
+                     QFile::encodeName(root + "/b/peer").constData()), 0);
+        QCOMPARE(runDirectorySizeWork(workFor(database, {root}, "first")).snapshots.value(root).totals.bytes, 70);
+
+        QVERIFY(QFile::rename(root + "/a/script", root + "/b/image.raw"));
+        write(root + "/b/image.raw", 5000);
+        auto hint = workFor(database, {root}, "second");
+        hint.paths = {root + "/b/image.raw"};
+        const auto grown = runDirectorySizeWork(hint);
+        QVERIFY2(grown.error.isEmpty(), qPrintable(grown.error));
+        // The stale "script" record keeps its own 10 bytes until its directory is compared.
+        QCOMPARE(grown.snapshots.value(root).totals.bytes, 10 + 30 + 30 + 5000);
+
+        // A real hard link whose other name vanished unnoticed: the record of
+        // the missing name is stale as well and is left alone.
+        QVERIFY(QFile::rename(root + "/b/peer", root + "/b/renamed"));
+        write(root + "/a/linked", 100);
+        auto link = workFor(database, {root}, "third");
+        link.paths = {root + "/a/linked"};
+        const auto linked = runDirectorySizeWork(link);
+        QVERIFY2(linked.error.isEmpty(), qPrintable(linked.error));
+        QCOMPARE(linked.snapshots.value(root).totals.bytes, 10 + 100 + 30 + 5000);
+
+        auto reconcile = workFor(database, {root}, "fourth");
+        reconcile.reconcile = {root};
+        const auto exact = runDirectorySizeWork(reconcile);
+        QVERIFY2(exact.error.isEmpty(), qPrintable(exact.error));
+        QCOMPARE(exact.snapshots.value(root).totals.bytes, 100 + 100 + 5000);
+    }
+    void visibleDirectoriesAreComparedAgainOnReturn()
+    {
+        QTemporaryDir temp;
+        const auto root = temp.path() + "/files", database = temp.path() + "/cache/index.sqlite";
+        write(root + "/nested/deep/big", 900);
+        write(root + "/nested/deep/small", 3);
+        DirectorySizeIndex index(database);
+        index.retain(this, root);
+        index.setWatchedDirectories(this, {root});
+        index.request(root);
+        QVERIFY(wait(index, root, 903));
+        // Deleted below the watched directory: no event reaches the index.
+        QVERIFY(QFile::remove(root + "/nested/deep/big"));
+        QSignalSpy jobs(&index, &DirectorySizeIndex::workCompleted);
+        index.revalidateVisible(); // just compared: repeated focus changes cost nothing
+        QTest::qWait(600);
+        QCOMPARE(jobs.count(), 0);
+        QCOMPARE(index.snapshot(root).totals.bytes, 903);
+        QTest::qWait(4700);
+        index.revalidateVisible();
+        QVERIFY(wait(index, root, 3));
+        // A reader coming back to the folder triggers the same comparison.
+        write(root + "/nested/deep/later", 40);
+        QObject visitor;
+        QTest::qWait(5100);
+        index.retain(&visitor, root + "/nested");
+        index.request(root + "/nested");
+        QVERIFY(wait(index, root + "/nested", 43));
     }
     void lostEventsInvalidateEvictedRecords()
     {

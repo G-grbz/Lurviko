@@ -787,6 +787,13 @@ int main(int argc, char *argv[])
     // folder. Visible requests can interrupt the shared low-priority writer
     // without losing completed subtrees; a cached root does not start over.
     QTimer::singleShot(1200, &app, [] { DirectorySizeIndex::instance()->warmup(); });
+    // Files deleted or created in a terminal or another file manager below
+    // the open folders send no event. Coming back to this window is when
+    // their sizes are looked at again.
+    QObject::connect(&app, &QGuiApplication::applicationStateChanged, &app, [](Qt::ApplicationState state) {
+        if (state == Qt::ApplicationActive)
+            DirectorySizeIndex::instance()->revalidateVisible();
+    });
 
     return app.exec();
 }

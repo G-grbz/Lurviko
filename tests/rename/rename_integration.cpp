@@ -140,6 +140,35 @@ ApplicationWindow {
                            && pane->property("selectedUrl").toString() == restoredUrl; }), "rename back selects the restored result");
         pause(180); window->grabWindow();
         require(view->property("contentY").toDouble() - view->property("originY").toDouble() < 500, "rename back scrolls to its new position near the top");
+        // Arrow keys the editor has no use for must stay in it. Right at the
+        // end of the name (Left at its start, Up, Down) used to reach the
+        // view, which moved to a neighbouring item and ended the rename.
+        select("file-001.txt"); key(Qt::Key_F2);
+        const auto renaming = [&] { return pane->property("inlineRenameUrl").toString().endsWith("file-001.txt"); };
+        require(renaming(), "F2 starts the rename used for the arrow keys");
+        auto editor = window->activeFocusItem();
+        require(editor && editor->objectName().endsWith("RenameInput"), "arrow-key editor receives focus");
+        const int length = editor->property("text").toString().size();
+        key(Qt::Key_End); key(Qt::Key_Right); key(Qt::Key_Right);
+        require(renaming() && window->activeFocusItem() == editor, "Right at the end of the name keeps the rename open");
+        require(editor->property("cursorPosition").toInt() == length, "Right at the end leaves the cursor at the end");
+        key(Qt::Key_Left);
+        require(editor->property("cursorPosition").toInt() == length - 1, "Left still moves the cursor inside the name");
+        key(Qt::Key_Home); key(Qt::Key_Left); key(Qt::Key_Left);
+        require(renaming() && window->activeFocusItem() == editor, "Left at the start of the name keeps the rename open");
+        require(editor->property("cursorPosition").toInt() == 0, "Left at the start leaves the cursor at the start");
+        key(Qt::Key_Down);
+        require(renaming() && window->activeFocusItem() == editor, "Down keeps the rename open");
+        require(editor->property("cursorPosition").toInt() == length, "Down moves the cursor to the end of the name");
+        key(Qt::Key_Up);
+        require(renaming() && window->activeFocusItem() == editor, "Up keeps the rename open");
+        require(editor->property("cursorPosition").toInt() == 0, "Up moves the cursor to the start of the name");
+        key(Qt::Key_Down, Qt::ShiftModifier);
+        require(editor->property("selectedText").toString().size() == length, "Shift+Down selects to the end of the name");
+        require(pane->property("selectedUrl").toString().endsWith("file-001.txt"), "the renamed item stays the selected one");
+        key(Qt::Key_Escape);
+        require(pane->property("inlineRenameUrl").toString().isEmpty(), "Escape still cancels the rename");
+        require(QFile::exists(base + "/file-001.txt"), "the cancelled rename changed nothing");
     }
     auto rowsShowTheirFiles = [&](bool gridMode) {
         auto view = findItem(pane, gridMode ? "fileGridView" : "fileListView");

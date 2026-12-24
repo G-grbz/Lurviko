@@ -5899,6 +5899,7 @@ Rectangle {
                                 GTextField {
                                     id: gridRenameInput
                                     objectName: "gridRenameInput"
+                                    keepArrowKeys: true
                                     anchors.fill: parent
                                     visible: root.inlineRenameUrl === itemUrl
                                     z: 20
@@ -6440,6 +6441,7 @@ Rectangle {
                                 GTextField {
                                     id: listRenameInput
                                     objectName: "listRenameInput"
+                                    keepArrowKeys: true
                                     anchors.left: parent.left
                                     anchors.right: parent.right
                                     anchors.verticalCenter: parent.verticalCenter

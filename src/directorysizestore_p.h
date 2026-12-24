@@ -28,6 +28,13 @@ struct DirectorySizeWork {
     QString databasePath;
     QString session;
     QStringList requested, verify, peek, paths, directories;
+    // Requested roots a visible reader just (re)opened: their cached tree is
+    // compared with the directories on disk, because nothing watches below
+    // the visible directory and external changes there send no event.
+    QStringList reconcile;
+    // Reconciled trees up to this many cached files are verified file by file
+    // (a few hundred milliseconds), larger ones by directory timestamps only.
+    qint64 exactFiles = 50000;
     // Additional known mount boundaries (also useful for isolated topology tests).
     QStringList mountBoundaries;
     QStringList virtualRoots;
@@ -53,6 +60,8 @@ struct DirectorySizeWorkResult {
     QStringList verifyAgain;
     QStringList changedDirectories;
     QHash<quint64, DirectorySizeSnapshot> selections;
+    // Wall time (ns) each reconciled root took; the caller spaces repeats by it.
+    QHash<QString, qint64> reconciled;
 };
 DirectorySizeWorkResult runDirectorySizeWork(const DirectorySizeWork& work);
 DirectorySizeWorkResult readDirectorySizeSnapshots(const DirectorySizeWork& work);
