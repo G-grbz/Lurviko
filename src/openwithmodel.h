@@ -51,6 +51,10 @@ public:
     Q_INVOKABLE bool hasPreferredApplication(const QString &itemUrl, const QString &mimeType = QString()) const;
     Q_INVOKABLE void openDefaults(const QStringList &itemUrls);
     Q_INVOKABLE bool setDefaultApplication(const QString &desktopEntry);
+    // Rows for the "More…" chooser: applications made for the selected types
+    // first, then every other installed application. A row with "header" set
+    // starts a section ("recommended" or "all"). An empty filter lists all.
+    Q_INVOKABLE QVariantList applicationChoices(const QString &filter = QString()) const;
     Q_INVOKABLE QString nameForDesktopEntry(const QString &desktopEntry) const;
     Q_INVOKABLE int indexForDesktopEntry(const QString &desktopEntry) const;
 
@@ -71,6 +75,9 @@ private:
 
     QVector<AppEntry> m_apps;
     QString m_mimeType;
+    // Type the application list and the default belong to: m_mimeType, or the
+    // detected type when the caller only knew "application/octet-stream".
+    QString m_resolvedMimeType;
     QString m_itemUrl;
     QStringList m_itemUrls;
     QString m_defaultDesktopEntry;

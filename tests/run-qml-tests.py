@@ -358,10 +358,18 @@ int main(int argc, char **argv) {
     link[link.index("-o") + 1] = str(root / "qml-tests")
     link.extend(["-lQt6QuickTest", "-lQt6Test"])
     subprocess.run(link, cwd=build, check=True)
+    # Never the SSH files of the account that runs the tests.
+    ssh_folder = root / "ssh"
+    ssh_folder.mkdir(mode=0o700)
+    (ssh_folder / "config").write_text(
+        "Host gateway\n  HostName 192.0.2.1\n  User root\n\nHost nas\n  HostName 192.168.1.10\n")
+    (ssh_folder / "known_hosts").write_text("".join(
+        f"{host} ssh-ed25519 AAAA\n" for host in ("192.0.2.92", "198.51.100.2", "[box.local]:2222")))
     report = root / "results.txt"
     environment = dict(os.environ,
         PATH=str(helpers) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
         LURVIKO_QML_SHARED_FOLDER=str(shared_folder),
+        LURVIKO_SSH_DIR=str(ssh_folder),
         LURVIKO_USERSHARE_DIR=str(usershares),
         QT_QPA_PLATFORM=os.environ.get("LURVIKO_QML_TEST_QPA", "offscreen"),
         QT_QUICK_BACKEND=os.environ.get("LURVIKO_QML_TEST_BACKEND", "software"),

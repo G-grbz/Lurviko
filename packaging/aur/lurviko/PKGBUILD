@@ -48,6 +48,8 @@ optdepends=(
   'avahi: finding SSH/SFTP servers on the local network'
   'kio-admin: authenticated administrator locations'
   'polkit: administrator authentication for permissions, Samba password and share status'
+  'bluedevil: sending files via Bluetooth'
+  'bluez-obex: file transfer service required for sending via Bluetooth'
   'xdg-desktop-portal: optional system-wide native Open/Save dialogs'
 )
 install=lurviko.install

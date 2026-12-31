@@ -436,7 +436,9 @@ Item {
                 try {
                     const artwork = {cut: "edit-cut.svg", copy: "edit-copy.svg", paste: "edit-paste.svg",
                         rename: "edit-rename.svg", trash: "delete.svg",
-                        clipboard_history: "clipboard.svg", properties: "properties.svg"}
+                        clipboard_history: "clipboard.svg", properties: "properties.svg",
+                        share_kdeconnect: "menu-kdeconnect.svg", share_bluetooth: "menu-bluetooth.svg",
+                        share_email: "menu-mail.svg"}
                     for (const mode of [false, true]) {
                         AppTheme.setSystemIcons(mode)
                         for (const key in artwork) {

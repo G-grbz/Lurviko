@@ -520,7 +520,9 @@ Item {
         // A real navigation inside the tab is a fresh directory view. Only
         // switching away from and back to the same tab restores its scroll.
         searchState.viewScrollY = 0
-        if (suppressTabHistory) {
+        // A server that opens its home folder instead replaces the location, so
+        // Back does not return to an address that redirects again.
+        if (suppressTabHistory || leftPane.directory.followingRedirection()) {
             next[currentTab] = withSearchState({
                 "location": location,
                 "back": oldTab.back ? oldTab.back.slice() : [],
@@ -644,6 +646,7 @@ Item {
 
     // Toolbar opener of the clipboard history (created by the command Repeater).
     property Item clipboardHistoryButton: null
+    property Item kdeConnectButton: null
 
     function showToast(message) {
         toastLabel.text = page.lang.localizeMessage(message)
@@ -672,6 +675,8 @@ Item {
             wheelSpeedPopup.close()
         if (clipboardHistoryPopup !== menu && clipboardHistoryPopup.visible)
             clipboardHistoryPopup.close()
+        if (kdeConnectMenu !== menu && kdeConnectMenu.visible)
+            kdeConnectMenu.requestClose()
         if (hiddenFilesMenu !== menu && hiddenFilesMenu.visible)
             hiddenFilesMenu.requestClose()
         if (toolbarViewMenu !== menu && toolbarViewMenu.visible)
@@ -696,6 +701,7 @@ Item {
             { button: viewButton, menu: toolbarViewMenu },
             { button: wheelSpeedButton, menu: wheelSpeedPopup },
             { button: page.clipboardHistoryButton, menu: clipboardHistoryPopup },
+            { button: page.kdeConnectButton, menu: kdeConnectMenu },
             { button: directoryMenuButton, menu: directoryPopup },
             { button: active ? active.recentLocationsOpener : null, menu: recentPopup }
         ]
@@ -727,6 +733,7 @@ Item {
                     // one place. Never synthesize a second mouse click.
                     if (wheelSpeedPopup.visible) wheelSpeedPopup.close()
                     if (hiddenFilesMenu.visible) hiddenFilesMenu.requestClose()
+                    if (kdeConnectMenu.visible) kdeConnectMenu.requestClose()
                     if (toolbarViewMenu.visible) toolbarViewMenu.requestClose()
                     active.openRecentLocationsMenu()
                 } else {
@@ -1098,10 +1105,44 @@ Item {
         popup: clipboardHistoryPopup; opener: page.clipboardHistoryButton
         onOutsideClickReleased: function(p) { page.recoverToolbarClick(p, clipboardHistoryPopup) }
     }
+    GPopupDismissHandler {
+        popup: kdeConnectMenu; opener: page.kdeConnectButton
+        onOutsideClickReleased: function(p) { page.recoverToolbarClick(p, kdeConnectMenu) }
+    }
     Connections {
         target: page.activePane
         function onMenuOutsideClickReleased(position, sourcePopup) {
             page.recoverToolbarClick(position, sourcePopup)
+        }
+    }
+
+    // Devices for the toolbar's KDE Connect button. The same entries stay in
+    // the Share submenu of the item context menu.
+    GMenu {
+        id: kdeConnectMenu
+        objectName: "toolbarKdeConnectMenu"
+        positioningBounds: page
+        parent: page
+        maximumPopupHeight: page.toolbarPopupHeight
+        closePolicy: Popup.CloseOnEscape
+        onAboutToShow: page.activePane.fileOperations.refreshShareTargets()
+        Instantiator {
+            model: page.activePane ? page.activePane.fileOperations.kdeConnectDevices : []
+            delegate: GMenuItem {
+                required property var modelData
+                icon.name: "kdeconnect"
+                text: lang.language === "tr" ? modelData.name + " cihazına gönder" : "Send to " + modelData.name
+                onTriggered: page.activePane.fileOperations.shareViaKdeConnect(
+                                 page.activePane.localUploadSelectionUrls(), modelData.id)
+            }
+            onObjectAdded: function(index, object) { kdeConnectMenu.insertItem(index, object) }
+            onObjectRemoved: function(index, object) { kdeConnectMenu.removeItem(object) }
+        }
+        GMenuItem {
+            visible: page.activePane && page.activePane.fileOperations.kdeConnectDevices.length === 0
+            enabled: false
+            icon.name: "kdeconnect"
+            text: lang.language === "tr" ? "Bağlı KDE Connect cihazı yok" : "No connected KDE Connect device"
         }
     }
 
@@ -1953,6 +1994,10 @@ Item {
                                                   : commandBar.width < 420 ? 3
                                                   : commandBar.width < 500 ? 2
                                                   : commandBar.width < 640 ? 1 : 0
+                // The share buttons only use space that is really free; without
+                // it they remain in the context menu's Share submenu.
+                readonly property bool shareButtonsFit:
+                    commandBar.width - (page.activePane.isCategoryLocation ? page.activePane.categoryToolsWidth : 0) >= 760
                 anchors.fill: parent
                 anchors.leftMargin: 8
                 anchors.rightMargin: 8
@@ -1992,14 +2037,31 @@ Item {
                         {key: "trash", icon: "delete.svg", label: lang.t("trash")},
                         {key: "clipboard_history", icon: "clipboard.svg",
                          label: lang.language === "tr" ? "Pano geçmişi" : "Clipboard history"},
-                        {key: "properties", icon: "properties.svg", label: lang.t("properties")}
+                        {key: "properties", icon: "properties.svg", label: lang.t("properties")},
+                        {key: "share_kdeconnect", icon: "menu-kdeconnect.svg", share: true,
+                         label: lang.language === "tr" ? "KDE Connect ile gönder" : "Send with KDE Connect"},
+                        {key: "share_bluetooth", icon: "menu-bluetooth.svg", share: true,
+                         label: lang.language === "tr" ? "Bluetooth ile gönder" : "Send via Bluetooth"},
+                        {key: "share_email", icon: "menu-mail.svg", share: true,
+                         label: lang.language === "tr" ? "E-posta ile gönder" : "Send via Email"}
                     ]
                     delegate: GToolButton {
                         id: commandButton
                         required property var modelData
                         readonly property bool historyButton: modelData.key === "clipboard_history"
+                        readonly property bool kdeConnectButton: modelData.key === "share_kdeconnect"
+                        readonly property bool shareButton: modelData.share === true
+                        readonly property var toolbarMenu: historyButton ? clipboardHistoryPopup
+                                                           : kdeConnectButton ? kdeConnectMenu : null
+                        readonly property bool shareAvailable: {
+                            const operations = page.activePane.fileOperations
+                            return kdeConnectButton ? operations.kdeConnectAvailable
+                                 : modelData.key === "share_bluetooth" ? operations.bluetoothAvailable
+                                 : operations.emailShareAvailable
+                        }
                         objectName: "command_" + modelData.key
-                        visible: !((commandControls.compactLevel >= 2 && (modelData.key === "rename" || modelData.key === "properties"
+                        visible: shareButton ? shareAvailable && commandControls.shareButtonsFit
+                                 : !((commandControls.compactLevel >= 2 && (modelData.key === "rename" || modelData.key === "properties"
                                                                           || historyButton))
                                    || (commandControls.compactLevel >= 3 && (modelData.key === "cut" || modelData.key === "copy")))
                         implicitWidth: 34; implicitHeight: commandControls.controlHeight
@@ -2008,17 +2070,29 @@ Item {
                         icon.width: 16; icon.height: 16
                         enabled: historyButton ? ClipboardHistory.count > 0
                                  : modelData.key === "paste" ? page.activePane.canPasteHere
+                                 // Folders can be sent with KDE Connect only.
+                                 : shareButton ? page.activePane.canShareSelection
+                                                 && (kdeConnectButton || page.activePane.selectedCount > 1
+                                                     || !page.activePane.selectedIsDir)
                                  : page.activePane.selectedCount > 0
                         Accessible.name: modelData.label
                         GToolTip {
-                            text: parent.historyButton ? parent.modelData.label
+                            text: parent.historyButton || parent.shareButton ? parent.modelData.label
                                   : parent.modelData.label + page.activePane.shortcutSuffix(parent.modelData.key)
                         }
-                        Component.onCompleted: if (historyButton) page.clipboardHistoryButton = commandButton
-                        onPressed: if (historyButton) page.prepareToolbarMenu(clipboardHistoryPopup)
+                        Component.onCompleted: {
+                            if (historyButton) page.clipboardHistoryButton = commandButton
+                            else if (kdeConnectButton) page.kdeConnectButton = commandButton
+                        }
+                        onPressed: if (toolbarMenu) page.prepareToolbarMenu(toolbarMenu)
                         onClicked: {
-                            if (historyButton)
-                                page.openToolbarMenu(clipboardHistoryPopup, commandButton)
+                            const pane = page.activePane
+                            if (toolbarMenu)
+                                page.openToolbarMenu(toolbarMenu, commandButton)
+                            else if (modelData.key === "share_bluetooth")
+                                pane.fileOperations.shareViaBluetooth(pane.localUploadSelectionUrls())
+                            else if (modelData.key === "share_email")
+                                pane.fileOperations.shareViaEmail(pane.localUploadSelectionUrls())
                             else
                                 page.runShortcutAction(modelData.key)
                         }
@@ -2162,6 +2236,7 @@ Item {
                         menuWasOpenOnPress = false
                         if (wheelSpeedPopup.visible) wheelSpeedPopup.close()
                         if (hiddenFilesMenu.visible) hiddenFilesMenu.requestClose()
+                        if (kdeConnectMenu.visible) kdeConnectMenu.requestClose()
                         if (toolbarViewMenu.visible) toolbarViewMenu.requestClose()
                         page.activePane.openDirectoryMenu(directoryMenuButton)
                     }
@@ -2263,7 +2338,8 @@ Item {
                     forwardNavigationEnabled: page.canGoForward()
                     onLocationChangedByUser: function(location) {
                         page.updateTabFromPane(location)
-                        page.quickAccessModel.setLastLocation(location)
+                        if (!leftPane.directory.followingRedirection())
+                            page.quickAccessModel.setLastLocation(location)
                         if (page.activePane === leftPane)
                             page.sidebarLocationChanged(location)
                     }
@@ -2338,7 +2414,8 @@ Item {
                 backNavigationEnabled: page.canGoBack()
                 forwardNavigationEnabled: page.canGoForward()
                 onLocationChangedByUser: function(location) {
-                    page.quickAccessModel.setLastLocation(location)
+                    if (!rightPane.directory.followingRedirection())
+                        page.quickAccessModel.setLastLocation(location)
                     if (page.activePane === rightPane)
                         page.sidebarLocationChanged(location)
                 }

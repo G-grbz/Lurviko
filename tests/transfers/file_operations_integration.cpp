@@ -28,6 +28,9 @@ static void pause(int ms) { QEventLoop loop; QTimer::singleShot(ms,&loop,&QEvent
 static bool until(const std::function<bool()> &check, int timeout=15000) {
     QElapsedTimer timer; timer.start(); while (!check() && timer.elapsed()<timeout) pause(10); return check();
 }
+// KIO's trash worker looks for a trash folder on every mounted volume before it
+// answers; a sleeping disk or network share there can hold it up for minutes.
+static constexpr int trashTimeout = 180000;
 // What `du -sB1 path` reports: the allocated blocks of the entry and of
 // everything below it, directories included, a file with several names once.
 static qint64 usage(const QString &path, QSet<QPair<quint64, quint64>> &seen) {
@@ -228,14 +231,14 @@ int main(int argc,char **argv) {
     QString trashUrl;
     QObject::connect(qobject_cast<KIO::CopyJob*>(FileOperationsTestAccess::active(ops)),&KIO::CopyJob::copyingDone,&app,
         [&](KIO::Job *,const QUrl &from,const QUrl &to,const QDateTime &,bool,bool) { if(from==QUrl::fromLocalFile(trashed)) trashUrl=to.toString(); });
-    const bool trashDone=until([&]{return finished;});
+    const bool trashDone=until([&]{return finished;},trashTimeout);
     if(!trashDone||!success) std::fprintf(stderr,"TRASH RESULT: finished=%d success=%d %s\n",finished,success,qPrintable(lastMessage));
     require(trashDone&&success&&!QFile::exists(trashed),"actual trash succeeds");
     exactSize(root+"/source", 22);
     require(!trashUrl.isEmpty(),"KIO reports actual trash URL including its volume id");
     finished=false; ops.restoreFromTrash({trashUrl});
     require(ops.ioBusy(),"restore is tracked immediately");
-    const bool restored=until([&]{return finished;});
+    const bool restored=until([&]{return finished;},trashTimeout);
     if(!restored||!success) std::fprintf(stderr,"RESTORE RESULT: %s %s\n",qPrintable(trashUrl),qPrintable(lastMessage));
     require(restored&&success&&read(trashed)=="restore me","actual trash restore succeeds and is tracked");
     exactSize(root+"/source", 32);

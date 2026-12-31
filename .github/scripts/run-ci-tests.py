@@ -67,7 +67,7 @@ SUITES = {
     ),
     "desktop": (
         *python_checks("run-terminal-tests", "run-samba-share-tests", "run-sftp-tests"),
-        *python_checks("run-menu-tests", arch_only=True),
+        *python_checks("run-menu-tests", "run-target-tests", arch_only=True),
     ),
     "qml": python_checks("run-qml-tests"),
 }

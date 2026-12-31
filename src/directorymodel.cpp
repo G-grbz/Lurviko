@@ -21,6 +21,7 @@
 #include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QProcess>
+#include <QScopedValueRollback>
 #include <QSaveFile>
 #include <QStorageInfo>
 #include <QThreadPool>
@@ -128,6 +129,26 @@ LocalLinkMetadata localLinkMetadata(const QString &path, const QString &suffix)
     if (::lstat(nativePath.constData(), &st) == 0) {
         if (S_ISREG(st.st_mode) && st.st_nlink > 1) result.type = QStringLiteral("hardlink");
         if (suffix == QStringLiteral("svg") || suffix == QStringLiteral("svgz")) result.previewRevision = svgPreviewIdentity(st);
+    }
+    return result;
+}
+
+// Link metadata of a KIO row. Remote rows and admin:/ rows have no local path:
+// KIO reports symlinks only, with the target as written in the link. For
+// admin:/ the entry is a local one, so hard links and shortcuts are recognized
+// as far as this unprivileged process may look.
+LocalLinkMetadata kioLinkMetadata(const KIO::UDSEntry &uds, const QUrl &url, const QString &localPath,
+                                  const QString &suffix)
+{
+    if (!localPath.isEmpty())
+        return localLinkMetadata(localPath, suffix);
+    LocalLinkMetadata result;
+    result.target = uds.stringValue(KIO::UDSEntry::UDS_LINK_DEST);
+    if (!result.target.isEmpty()) {
+        result.type = QStringLiteral("symlink");
+    } else if (url.scheme() == QStringLiteral("admin") && !uds.isDir()) {
+        result = localLinkMetadata(url.path(), suffix);
+        result.previewRevision.clear();
     }
     return result;
 }
@@ -1908,19 +1929,26 @@ void DirectoryModel::loadSearch(bool incremental)
             const QString name = uds.stringValue(KIO::UDSEntry::UDS_NAME);
             if (name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral(".."))
                 continue;
-            const bool hidden = uds.numberValue(KIO::UDSEntry::UDS_HIDDEN, name.startsWith('.') ? 1 : 0) != 0;
+            // A recursive listing names entries relative to the searched folder
+            // ("sub/file"). The query applies to the file name, as it does in
+            // a local search; wildcards never match across a slash.
+            const QString fileName = name.section(QLatin1Char('/'), -1);
+            const bool hidden = uds.numberValue(KIO::UDSEntry::UDS_HIDDEN, fileName.startsWith('.') ? 1 : 0) != 0;
             if (!m_showHidden && hidden)
                 continue;
-            if (!matcher.match(name).hasMatch())
+            if (!matcher.match(fileName).hasMatch())
                 continue;
 
             Entry e;
-            e.name = uds.stringValue(KIO::UDSEntry::UDS_DISPLAY_NAME);
-            if (e.name.isEmpty()) e.name = name;
+            if (fileName == name) e.name = uds.stringValue(KIO::UDSEntry::UDS_DISPLAY_NAME);
+            if (e.name.isEmpty()) e.name = fileName;
             const QString explicitUrl = uds.stringValue(KIO::UDSEntry::UDS_URL);
             const QString localPath = uds.stringValue(KIO::UDSEntry::UDS_LOCAL_PATH);
-            if (!explicitUrl.isEmpty()) e.url = QUrl(explicitUrl);
-            else if (!localPath.isEmpty()) e.url = QUrl::fromLocalFile(localPath);
+            // As in the folder listing: results of an administrator search
+            // never fall back to normal user permissions.
+            const bool administrator = base.scheme() == QStringLiteral("admin");
+            if (!administrator && !explicitUrl.isEmpty()) e.url = QUrl(explicitUrl);
+            else if (!administrator && !localPath.isEmpty()) e.url = QUrl::fromLocalFile(localPath);
             else {
                 QUrl itemUrl = entryBase;
                 QString path = itemUrl.path();
@@ -1937,18 +1965,10 @@ void DirectoryModel::loadSearch(bool incremental)
             if (!e.localPath.isEmpty()) e.created = QFileInfo(e.localPath).birthTime();
             if (!e.created.isValid()) e.created = e.modified;
             e.suffix = QFileInfo(name).suffix().toLower();
-            if (!e.localPath.isEmpty()) {
-                const LocalLinkMetadata linkMetadata = localLinkMetadata(e.localPath, e.suffix);
-                e.linkType = linkMetadata.type;
-                e.linkTarget = linkMetadata.target;
-                e.previewRevision = linkMetadata.previewRevision;
-            } else {
-                const QString linkDest = uds.stringValue(KIO::UDSEntry::UDS_LINK_DEST);
-                if (!linkDest.isEmpty()) {
-                    e.linkType = QStringLiteral("symlink");
-                    e.linkTarget = linkDest;
-                }
-            }
+            const LocalLinkMetadata linkMetadata = kioLinkMetadata(uds, e.url, e.localPath, e.suffix);
+            e.linkType = linkMetadata.type;
+            e.linkTarget = linkMetadata.target;
+            e.previewRevision = linkMetadata.previewRevision;
             e.hidden = hidden;
             e.mimeType = uds.stringValue(KIO::UDSEntry::UDS_MIME_TYPE);
             e.systemIconName = uds.stringValue(KIO::UDSEntry::UDS_ICON_NAME);
@@ -2819,6 +2839,20 @@ void DirectoryModel::loadKio()
     if (trashRoot)
         loadHomeTrashPreview(generation);
 
+    connect(job, &KIO::ListJob::redirection, this, [this, generation](KIO::Job *, const QUrl &url) {
+        if (generation != m_kioGeneration || url.scheme() != m_location.scheme() || url.host().isEmpty())
+            return;
+        // Rows, new folders and pasted files belong to the folder that is
+        // really listed. A mere "/" or user name is not another folder.
+        const QUrl target = normalizeLocation(url.toString());
+        const auto cleanPath = [](const QUrl &value) { return QDir::cleanPath(QLatin1Char('/') + value.path()); };
+        if (cleanPath(target) == cleanPath(m_location))
+            return;
+        m_location = target;
+        const QScopedValueRollback<bool> guard(m_followingRedirection, true);
+        emit locationChanged();
+    });
+
     connect(job, &KIO::ListJob::entries, this,
             [this, generation, trashLocation, trashRoot, listedEntries](KIO::Job *, const KIO::UDSEntryList &entries) {
         if (generation != m_kioGeneration)
@@ -2873,18 +2907,10 @@ void DirectoryModel::loadKio()
                 e.created = QFileInfo(e.localPath).birthTime();
             if (!e.created.isValid()) e.created = e.modified;
             e.suffix = QFileInfo(name).suffix().toLower();
-            if (!trashLocation && !e.localPath.isEmpty()) {
-                const LocalLinkMetadata linkMetadata = localLinkMetadata(e.localPath, e.suffix);
-                e.linkType = linkMetadata.type;
-                e.linkTarget = linkMetadata.target;
-                e.previewRevision = linkMetadata.previewRevision;
-            } else {
-                const QString linkDest = uds.stringValue(KIO::UDSEntry::UDS_LINK_DEST);
-                if (!linkDest.isEmpty()) {
-                    e.linkType = QStringLiteral("symlink");
-                    e.linkTarget = linkDest;
-                }
-            }
+            const LocalLinkMetadata linkMetadata = kioLinkMetadata(uds, e.url, trashLocation ? QString() : e.localPath, e.suffix);
+            e.linkType = linkMetadata.type;
+            e.linkTarget = linkMetadata.target;
+            e.previewRevision = linkMetadata.previewRevision;
             e.hidden = uds.numberValue(KIO::UDSEntry::UDS_HIDDEN, name.startsWith('.') ? 1 : 0) != 0;
             if (!m_showHidden && e.hidden)
                 continue;

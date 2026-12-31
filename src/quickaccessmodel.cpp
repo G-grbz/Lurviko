@@ -198,6 +198,20 @@ bool QuickAccessModel::pruneRecentLocations()
     return true;
 }
 
+void QuickAccessModel::removeRecentLocations(const QStringList &locations)
+{
+    const qsizetype before = m_recentLocations.size();
+    for (const QString &location : locations)
+        m_recentLocations.removeAll(normalize(location));
+    if (m_recentLocations.size() == before)
+        return;
+    // Saves both values when the last location was among the removed ones.
+    if (pruneRecentLocations())
+        return;
+    QSettings().setValue(QStringLiteral("navigation/recentLocations"), m_recentLocations);
+    emit recentLocationsChanged();
+}
+
 QString QuickAccessModel::safeIcon(const QString &icon)
 {
     const QString trimmed = icon.trimmed();

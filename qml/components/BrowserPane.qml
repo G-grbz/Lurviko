@@ -201,6 +201,8 @@ Rectangle {
     property string selectedLinkTarget: ""
     property string pendingHardLinkRevealSource: ""
     property bool pendingHardLinkRevealNewTab: false
+    // Server link target being checked: { info, newTab, origin }.
+    property var pendingRemoteTarget: null
     property var selectedUrls: []
     property var selectedLookup: ({})
     property int selectionRevision: 0
@@ -435,6 +437,10 @@ Rectangle {
     readonly property bool isTrashLocation: directory.location.startsWith("trash:")
     readonly property string homeLocation: StandardPaths.writableLocation(StandardPaths.HomeLocation)
     readonly property bool currentLocationIsHome: root.normalizedLocalPath(directory.location) === root.normalizedLocalPath(root.homeLocation)
+    // Cheap check for toolbar buttons: looks at the primary item only. The
+    // whole selection is examined when it is sent (localUploadSelectionUrls).
+    readonly property bool canShareSelection: selectedCount > 0 && selectedLocalPath.length > 0
+                                              && !selectedIsCloud && !isTrashLocation && !selectedUrl.startsWith("admin:")
     readonly property bool selectedIsArchive: selectedCount === 1 && !selectedIsDir && selectedLocalPath.length > 0
                                               && isArchive(selectedName, selectedMimeType)
     // Disk images (ISO, IMG, SquashFS, qcow2, ...): "Mount" when detached,
@@ -3321,10 +3327,23 @@ Rectangle {
             root.revealExternalItem(String(info.parentLocation), String(info.itemUrl))
     }
 
+    // Where the selected item's target is resolved from. Anything reached from
+    // an administrator view (also its search results) stays in that view.
+    function selectedTargetBase() {
+        if (root.selectedUrl.startsWith("admin:"))
+            return root.selectedUrl
+        if (directory.location.startsWith("admin:"))
+            return directory.location
+        // On a server (sftp://host/...) targets are paths of that server.
+        if (!root.selectedLocalPath.length && /^[a-z][a-z0-9+.-]*:\/\/[^\/]/i.test(root.selectedUrl))
+            return root.selectedUrl
+        return root.selectedLocalPath
+    }
+
     function openSelectedContainingFolder(newTab) {
         if (root.selectedCount !== 1 || !root.selectedUrl.length)
             return
-        const info = fileOps.navigationTarget(root.selectedUrl, root.selectedLocalPath)
+        const info = fileOps.navigationTarget(root.selectedUrl, root.selectedTargetBase())
         root.revealNavigationTarget(info, newTab)
     }
 
@@ -3342,7 +3361,13 @@ Rectangle {
             root.requestToast(lang.language === "tr" ? "Bağlantı hedefi bulunamadı." : "Link target is unavailable.")
             return
         }
-        const info = fileOps.navigationTarget(root.selectedLinkTarget, root.selectedLocalPath)
+        const info = fileOps.navigationTarget(root.selectedLinkTarget, root.selectedTargetBase())
+        if (info && info.remote) {
+            // The answer takes a moment; it counts only while this folder is open.
+            root.pendingRemoteTarget = { info: info, newTab: newTab, origin: directory.location }
+            fileOps.checkRemoteTarget(info.itemUrl)
+            return
+        }
         root.revealNavigationTarget(info, newTab)
     }
 
@@ -4173,11 +4198,24 @@ Rectangle {
             root.pendingHardLinkRevealSource = ""
             root.pendingHardLinkRevealNewTab = false
             if (!peerUrl || !peerUrl.length) {
-                root.requestToast(lang.language === "tr" ? "Hardlink eşi bulunamadı." : "No hard-link peer was found.")
+                // The search runs as the user, also from an administrator view.
+                if (String(sourceUrl).startsWith("admin:"))
+                    root.requestToast(lang.language === "tr" ? "Hardlink eşi, okuma izniniz olan klasörlerde bulunamadı."
+                                                             : "No hard-link peer was found in the folders you can read.")
+                else
+                    root.requestToast(lang.language === "tr" ? "Hardlink eşi bulunamadı." : "No hard-link peer was found.")
                 return
             }
             const info = fileOps.navigationTarget(peerUrl, "")
             root.revealNavigationTarget(info, newTab)
+        }
+        onRemoteTargetChecked: function(itemUrl, exists) {
+            const pending = root.pendingRemoteTarget
+            if (!pending || pending.info.itemUrl !== itemUrl)
+                return
+            root.pendingRemoteTarget = null
+            if (pending.origin === directory.location)
+                root.revealNavigationTarget(Object.assign({}, pending.info, { exists: exists }), pending.newTab)
         }
         onArchiveOverwriteConfirmationRequired: function(sourceUrl, destinationLocation, createSubfolder, conflicts) {
             root.pendingArchiveConflictSource = sourceUrl
@@ -5456,6 +5494,9 @@ Rectangle {
             recentLocations: root.quickAccessModel ? root.quickAccessModel.recentLocations : []
             textEditMenu: propertiesTextEditMenu
             onOpenLocation: function(url) { root.navigateTo(url) }
+            onRemoveRecentRequested: function(locations) {
+                if (root.quickAccessModel) root.quickAccessModel.removeRecentLocations(locations)
+            }
         }
 
         StackLayout {
@@ -9007,14 +9048,37 @@ Rectangle {
 
     GModalPopup {
         id: openWithPopup
+        objectName: "openWithPopup"
+        property var choices: []
+        function reload() { choices = openWithModel.applicationChoices(openWithFilter.text) }
+        function launch(desktopEntry) {
+            openWithModel.openWith(desktopEntry)
+            close()
+        }
+        // Enter opens the first application that is left in the list.
+        function launchFirst() {
+            for (let i = 0; i < choices.length; ++i) {
+                if (!choices[i].header) {
+                    launch(choices[i].desktopEntry)
+                    return
+                }
+            }
+        }
         parent: Overlay.overlay
         modal: true
         focus: true
         anchors.centerIn: parent
-        width: 430
-        height: 420
+        width: 460
+        height: Math.min(560, parent ? parent.height - 40 : 560)
         padding: 18
         background: GModalSurface { }
+        onAboutToShow: {
+            openWithFilter.text = ""
+            reload()
+            openWithList.positionViewAtBeginning()
+        }
+        onOpened: openWithFilter.forceActiveFocus()
+        onClosed: choices = []
 
         ColumnLayout {
             anchors.fill: parent
@@ -9031,8 +9095,22 @@ Rectangle {
                 Layout.fillWidth: true
             }
 
+            GTextField {
+                id: openWithFilter
+                objectName: "openWithFilter"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 36
+                placeholderText: lang.language === "tr" ? "Uygulama ara…" : "Search applications…"
+                onTextEdited: {
+                    openWithPopup.reload()
+                    openWithList.positionViewAtBeginning()
+                }
+                onAccepted: openWithPopup.launchFirst()
+            }
+
             ListView {
                 id: openWithList
+                objectName: "openWithList"
 
                 GPopupWheelScroll {
                     parent: openWithList
@@ -9040,42 +9118,56 @@ Rectangle {
                     view: openWithList
                     scrollbar: openWithList.ScrollBar.vertical
                 }
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                model: openWithModel
+                model: openWithPopup.choices
                 spacing: 5
                 clip: true
-                delegate: GButton {
-                    required property string name
-                    required property string iconName
-                    required property string desktopEntry
-                    required property bool isDefault
-                    width: openWithList.width
-                    height: 48
-                    HoverHandler { cursorShape: Qt.PointingHandCursor }
-                    onClicked: {
-                        openWithModel.openWith(desktopEntry)
-                        openWithPopup.close()
+                delegate: Item {
+                    id: openWithRow
+                    required property var modelData
+                    width: openWithList.width - 12
+                    height: modelData.header ? 26 : 48
+
+                    GText {
+                        visible: openWithRow.modelData.header
+                        anchors.left: parent.left
+                        anchors.leftMargin: 4
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: openWithRow.modelData.name === "recommended"
+                              ? (lang.language === "tr" ? "Önerilen uygulamalar" : "Recommended applications")
+                              : (lang.language === "tr" ? "Tüm uygulamalar" : "All applications")
+                        baseColor: AppTheme.textMuted
+                        basePixelSize: 11
+                        baseBold: true
                     }
-                    background: Rectangle { radius: 10; color: parent.hovered ? AppTheme.accentSoft : AppTheme.surfaceRaised; border.color: AppTheme.border }
-                    contentItem: RowLayout {
-                        spacing: 10
-                        CrispIcon {
-                            Layout.preferredWidth: 26
-                            Layout.preferredHeight: 26
-                            source: AppTheme.systemIcon(iconName || "application-x-executable")
-                            fillMode: Image.PreserveAspectFit
-                            asynchronous: true
+                    GButton {
+                        visible: !openWithRow.modelData.header
+                        anchors.fill: parent
+                        HoverHandler { cursorShape: Qt.PointingHandCursor }
+                        onClicked: openWithPopup.launch(openWithRow.modelData.desktopEntry)
+                        background: Rectangle { radius: 10; color: parent.hovered ? AppTheme.accentSoft : AppTheme.surfaceRaised; border.color: AppTheme.border }
+                        contentItem: RowLayout {
+                            spacing: 10
+                            CrispIcon {
+                                Layout.preferredWidth: 26
+                                Layout.preferredHeight: 26
+                                source: openWithRow.modelData.header ? ""
+                                        : AppTheme.systemIcon(openWithRow.modelData.iconName || "application-x-executable")
+                                fillMode: Image.PreserveAspectFit
+                                asynchronous: true
+                            }
+                            GText { text: openWithRow.modelData.name; baseColor: AppTheme.text; basePixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight }
+                            GText { visible: !!openWithRow.modelData.isDefault; text: lang.t("default_app"); baseColor: AppTheme.accent; basePixelSize: 9; baseBold: true }
                         }
-                        GText { text: name; baseColor: AppTheme.text; basePixelSize: 12; Layout.fillWidth: true; elide: Text.ElideRight }
-                        GText { visible: isDefault; text: lang.t("default_app"); baseColor: AppTheme.accent; basePixelSize: 9; baseBold: true }
                     }
                 }
             }
 
             GText {
-                visible: openWithModel.count === 0
-                text: lang.t("no_compatible_apps")
+                visible: openWithPopup.choices.length === 0
+                text: lang.language === "tr" ? "Uygulama bulunamadı." : "No applications found."
                 baseColor: AppTheme.textMuted
                 basePixelSize: 11
             }

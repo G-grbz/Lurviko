@@ -1,0 +1,12 @@
+{
+    "KDE-KIO-Protocols": {
+        "admin": {
+            "Class": ":local",
+            "input": "none",
+            "listing": ["Name", "Type", "Size", "Date", "Access", "Owner", "Group", "Link"],
+            "output": "filesystem",
+            "protocol": "admin",
+            "reading": true
+        }
+    }
+}

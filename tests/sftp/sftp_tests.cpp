@@ -1,6 +1,7 @@
 #include "sftpdirectory.h"
 #include <QDir>
 #include <QFile>
+#include <QMessageAuthenticationCode>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -14,6 +15,10 @@ class SftpTests : public QObject {
         QDir().mkpath(QFileInfo(path).absolutePath());
         QFile file(path); if (file.open(QIODevice::WriteOnly)) file.write(data);
         return path;
+    }
+    static QByteArray read(const QString& path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
     }
 private slots:
     void parsesConfigWithIncludesAndPatterns() {
@@ -122,6 +127,88 @@ Include conf.d/*.conf
         QCOMPARE(found.value("name").toString(), QString("My NAS.2"));
         QCOMPARE(found.value("url").toString(), QString("sftp://nas.local"));
         QVERIFY(directory.discoveryError().isEmpty());
+    }
+    void removesConfigHosts() {
+        const QByteArray before = "# keep\nHost *\n  ServerAliveInterval 30\n\n# router\nHost gateway\n  HostName 192.0.2.1\n  User root\n"
+            "  IdentityFile ~/.ssh/key\n\nHost nas  backup \"old nas\"\n\tHostName 192.168.1.10\n\nMatch host x\n  User y\n";
+        const auto path = write("edit/config", before);
+        QVERIFY(QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner));
+        SftpDirectory directory;
+        directory.setSshDirectoryForTest(root.filePath("edit"));
+        QCOMPARE(directory.removeConfigHost("gateway"), QString());
+        QCOMPARE(read(path), QByteArray("# keep\nHost *\n  ServerAliveInterval 30\n\n# router\n\n"
+            "Host nas  backup \"old nas\"\n\tHostName 192.168.1.10\n\nMatch host x\n  User y\n"));
+        QCOMPARE(read(root.filePath("edit/config.lurviko.bak")), before);
+        const auto ownerOnly = QFile::ReadOwner | QFile::WriteOwner | QFile::ReadUser | QFile::WriteUser;
+        QCOMPARE(QFile::permissions(path), ownerOnly);
+        QCOMPARE(QFile::permissions(root.filePath("edit/config.lurviko.bak")), ownerOnly);
+        // Only the alias goes when others share the block.
+        QCOMPARE(directory.removeConfigHost("nas"), QString());
+        QVERIFY(read(path).contains("Host backup \"old nas\"\n\tHostName 192.168.1.10\n"));
+        const auto unchanged = read(path);
+        QVERIFY(!directory.removeConfigHost("missing").isEmpty());
+        QCOMPARE(read(path), unchanged);
+    }
+    void removesConfigHostsFromIncludedAndLinkedFiles() {
+        write("inc/config", "Include conf.d/*\nHost web\n  User a\nHost guard\n  User b\n  Include other\n");
+        const auto real = write("dotfiles/work", "Host web\n  HostName web.internal\nHost db\n  User c\n");
+        QDir().mkpath(root.filePath("inc/conf.d"));
+        QVERIFY(QFile::link(real, root.filePath("inc/conf.d/work")));
+        SftpDirectory directory;
+        directory.setSshDirectoryForTest(root.filePath("inc"));
+        QCOMPARE(directory.removeConfigHost("web"), QString());
+        QCOMPARE(read(real), QByteArray("Host db\n  User c\n"));
+        QVERIFY(QFileInfo(root.filePath("inc/conf.d/work")).isSymLink());
+        QCOMPARE(QDir(root.filePath("inc/conf.d")).entryList(QDir::Files), QStringList{"work"});
+        const auto config = read(root.filePath("inc/config"));
+        QVERIFY(!config.contains("Host web"));
+        // Removing this block would also drop the files it includes.
+        QVERIFY(!directory.removeConfigHost("guard").isEmpty());
+        QCOMPARE(read(root.filePath("inc/config")), config);
+    }
+    void updatesConfigHosts() {
+        const auto path = write("update/config", "Host gateway\n  HostName = 192.0.2.1\n  User root\n  IdentityFile ~/.ssh/key\n\n"
+            "Host nas backup\n\tHostName 192.168.1.10\n\tPort 2222\n\nHost plain.example\n");
+        SftpDirectory directory;
+        directory.setSshDirectoryForTest(root.filePath("update"));
+        QCOMPARE(directory.updateConfigHost("gateway", "router", "10.0.0.1", "admin", 2200), QString());
+        QVERIFY2(read(path).startsWith("Host router\n  Port 2200\n  HostName = 10.0.0.1\n  User admin\n  IdentityFile ~/.ssh/key\n\n"),
+                 read(path).constData());
+        // Empty user and port 22 remove the settings again.
+        QCOMPARE(directory.updateConfigHost("router", "router", "10.0.0.1", "", 22), QString());
+        QVERIFY(read(path).startsWith("Host router\n  HostName = 10.0.0.1\n  IdentityFile ~/.ssh/key\n\n"));
+        // A shared block is split; the other alias keeps its settings.
+        QCOMPARE(directory.updateConfigHost("nas", "nas", "192.168.1.20", "me", 2222), QString());
+        QVERIFY2(read(path).contains("Host nas\n\tUser me\n\tHostName 192.168.1.20\n\tPort 2222\n\n"
+                                     "Host backup\n\tHostName 192.168.1.10\n\tPort 2222\n"), read(path).constData());
+        // A renamed host without HostName still reaches the same server.
+        QCOMPARE(directory.updateConfigHost("plain.example", "plain", "plain.example", "", 22), QString());
+        QVERIFY(read(path).endsWith("Host plain\n    HostName plain.example\n"));
+        const auto before = read(path);
+        QVERIFY(!directory.updateConfigHost("nas", "backup", "192.168.1.20", "me", 2222).isEmpty());
+        QVERIFY(!directory.updateConfigHost("nas", "a b", "192.168.1.20", "me", 2222).isEmpty());
+        QVERIFY(!directory.updateConfigHost("nas", "nas", "x\n  ProxyCommand y", "me", 2222).isEmpty());
+        QVERIFY(!directory.updateConfigHost("nas", "nas", "192.168.1.20", "a b", 2222).isEmpty());
+        QVERIFY(!directory.updateConfigHost("nas", "nas", "192.168.1.20", "me", 70000).isEmpty());
+        QCOMPARE(read(path), before);
+    }
+    void removesKnownHosts() {
+        // The hashed line is "nas.local" with the salt "saltsaltsaltsaltsalt".
+        const QByteArray salt = "saltsaltsaltsaltsalt";
+        const QByteArray hashed = "|1|" + salt.toBase64() + '|'
+            + QMessageAuthenticationCode::hash("nas.local", salt, QCryptographicHash::Sha1).toBase64() + " ssh-rsa BBBB\n";
+        const QByteArray before = "# mine\nnas.local,10.0.0.5 ssh-ed25519 AAAA comment\n[nas.local]:2222 ssh-ed25519 AAAA\n" + hashed
+            + "@revoked nas.local ssh-rsa CCCC\nother.example ssh-ed25519 AAAA\n";
+        const auto path = write("known/known_hosts", before);
+        SftpDirectory directory;
+        directory.setSshDirectoryForTest(root.filePath("known"));
+        QCOMPARE(directory.removeKnownHosts({QVariantMap{{"host", "nas.local"}, {"port", 22}}}), QString());
+        QCOMPARE(read(path), QByteArray("# mine\n10.0.0.5 ssh-ed25519 AAAA comment\n[nas.local]:2222 ssh-ed25519 AAAA\n"
+                                        "@revoked nas.local ssh-rsa CCCC\nother.example ssh-ed25519 AAAA\n"));
+        QCOMPARE(read(root.filePath("known/known_hosts.lurviko.bak")), before);
+        QCOMPARE(directory.removeKnownHosts({QVariantMap{{"host", "nas.local"}, {"port", 2222}},
+                                             QVariantMap{{"host", "10.0.0.5"}, {"port", 22}}}), QString());
+        QCOMPARE(read(path), QByteArray("# mine\n@revoked nas.local ssh-rsa CCCC\nother.example ssh-ed25519 AAAA\n"));
     }
     void discoveryWithoutAvahi() {
         SftpDirectory directory;

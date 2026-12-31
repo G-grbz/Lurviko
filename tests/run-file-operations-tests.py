@@ -40,4 +40,5 @@ with tempfile.TemporaryDirectory(prefix="lurviko-file-operations-", dir=build) a
         PULSE_SERVER="unix:" + str(root / "no-pulse"))
     if environment["QT_QPA_PLATFORM"] == "offscreen":
         environment["QT_QUICK_BACKEND"] = "software"
-    session_cleanup.run(["dbus-run-session", "--", str(root / "file-operations-tests")], env=environment, check=True, timeout=120)
+    # Leaves room for the trash and restore steps to use their full waits.
+    session_cleanup.run(["dbus-run-session", "--", str(root / "file-operations-tests")], env=environment, check=True, timeout=480)

@@ -193,6 +193,11 @@ public:
     Q_INVOKABLE bool restoreSearchSession(const QString &sessionId);
     Q_INVOKABLE void releaseSearchSession(const QString &sessionId);
 
+    // True while locationChanged() reports that the server opened another
+    // folder than the one asked for (sftp://host opens the home folder). This
+    // replaces the location; it is not a new step in the history.
+    Q_INVOKABLE bool followingRedirection() const { return m_followingRedirection; }
+
 signals:
     void gitEnabledChanged();
     void refreshCompleted();
@@ -218,6 +223,7 @@ signals:
     void entryFilterChanged();
 
 private:
+    friend struct DirectoryModelTestAccess;
     struct Entry {
         QString name;
         QUrl url;
@@ -329,6 +335,7 @@ private:
     static QUrl normalizeLocation(const QString &location);
 
     QUrl m_location;
+    bool m_followingRedirection = false;
     QPointer<ContentIndexModel> m_contentIndexSource;
     QVector<Entry> m_items;
     QString m_gitRoot;

@@ -1,17 +1,95 @@
 #include "openwithmodel.h"
 
+#include <QCoreApplication>
 #include <QMimeDatabase>
+#include <QPointer>
 #include <QProcess>
 #include <QSettings>
 #include <QSet>
+#include <QStandardPaths>
+#include <QTimer>
 #include <QUrl>
 #include <algorithm>
 
 #include <KApplicationTrader>
+#include <KConfigGroup>
+#include <KSharedConfig>
 #include <KService>
 #include <KIO/ApplicationLauncherJob>
 #include <KIO/OpenUrlJob>
 #include <KJob>
+
+namespace {
+
+QString canonicalMimeType(const QString &mimeType)
+{
+    const QMimeType type = QMimeDatabase().mimeTypeForName(mimeType);
+    return type.isValid() ? type.name() : mimeType;
+}
+
+// Defaults chosen here that the KDE service cache does not contain yet. The
+// cache is rebuilt by another process and re-read with a delay; until then
+// every pane must already open files with the new choice.
+QHash<QString, QString> &pendingDefaults()
+{
+    static QHash<QString, QString> defaults;
+    return defaults;
+}
+
+KService::Ptr preferredApplication(const QString &mimeType)
+{
+    if (!pendingDefaults().isEmpty()) {
+        const QString pending = pendingDefaults().value(canonicalMimeType(mimeType));
+        if (!pending.isEmpty()) {
+            if (const KService::Ptr service = KService::serviceByDesktopName(pending))
+                return service;
+        }
+    }
+    return KApplicationTrader::preferredService(mimeType);
+}
+
+// mimeapps.list may also hold entries under old names of the same type, such
+// as video/x-m4v for video/mp4. KService merges them with the real entry at
+// equal priority, so an application left there could win over the new default.
+void applyDefaultToAliases(const QString &mimeType, const QString &storageId)
+{
+    const auto config = KSharedConfig::openConfig(QStringLiteral("mimeapps.list"), KConfig::NoGlobals,
+                                                  QStandardPaths::GenericConfigLocation);
+    KConfigGroup defaults(config, QStringLiteral("Default Applications"));
+    KConfigGroup removed(config, QStringLiteral("Removed Associations"));
+    const QStringList aliases = QMimeDatabase().mimeTypeForName(mimeType).aliases();
+    for (const QString &alias : aliases) {
+        if (defaults.hasKey(alias))
+            defaults.writeXdgListEntry(alias, {storageId});
+    }
+    // A default that is also listed as removed would be ignored.
+    for (const QString &name : QStringList{mimeType} + aliases) {
+        QStringList entries = removed.readXdgListEntry(name);
+        if (entries.removeAll(storageId) == 0)
+            continue;
+        if (entries.isEmpty())
+            removed.deleteEntry(name);
+        else
+            removed.writeXdgListEntry(name, entries);
+    }
+    config->sync();
+}
+
+// Case- and accent-insensitive form, so "muzik" and "MÜZİK" find "Müzik".
+QString searchable(const QString &text)
+{
+    QString result;
+    const QString decomposed = text.normalized(QString::NormalizationForm_KD).toLower();
+    result.reserve(decomposed.size());
+    for (const QChar c : decomposed) {
+        if (c.isMark())
+            continue;
+        result += c == QChar(0x0131) ? QLatin1Char('i') : c;
+    }
+    return result.normalized(QString::NormalizationForm_KD).remove(QChar(0x0307));
+}
+
+}
 
 OpenWithModel::OpenWithModel(QObject *parent)
     : QAbstractListModel(parent)
@@ -143,6 +221,9 @@ void OpenWithModel::refresh()
         }
     }
 
+    m_resolvedMimeType = m_itemUrls.size() == 1 && mimeTypes.size() == 1
+        ? canonicalMimeType(mimeTypes.constFirst()) : QString();
+
     if (!mimeTypes.isEmpty()) {
         // Each file opens with its own type's default (openDefaults groups
         // by application). Different MIME types often share one application
@@ -150,7 +231,7 @@ void OpenWithModel::refresh()
         KService::Ptr shared;
         bool uniform = true;
         for (const QString &mime : std::as_const(mimeTypes)) {
-            const KService::Ptr preferred = KApplicationTrader::preferredService(mime);
+            const KService::Ptr preferred = preferredApplication(mime);
             if (!preferred || !preferred->isApplication()) {
                 uniform = false;
                 continue;
@@ -289,7 +370,7 @@ void OpenWithModel::openDefault(const QString &itemUrl, const QString &mimeType)
 
     const KService::Ptr preferred = resolvedMime.isEmpty()
         ? KService::Ptr{}
-        : KApplicationTrader::preferredService(resolvedMime);
+        : preferredApplication(resolvedMime);
 
     if (preferred && preferred->isApplication()) {
         auto *job = new KIO::ApplicationLauncherJob(preferred, this);
@@ -320,7 +401,7 @@ bool OpenWithModel::hasPreferredApplication(const QString &itemUrl, const QStrin
     if (resolvedMime.isEmpty() || resolvedMime == QStringLiteral("application/octet-stream"))
         resolvedMime = QMimeDatabase().mimeTypeForUrl(url).name();
     const KService::Ptr preferred = resolvedMime.isEmpty()
-        ? KService::Ptr{} : KApplicationTrader::preferredService(resolvedMime);
+        ? KService::Ptr{} : preferredApplication(resolvedMime);
     return preferred && preferred->isApplication();
 }
 
@@ -340,7 +421,7 @@ void OpenWithModel::openDefaults(const QStringList &itemUrls)
         if (!url.isValid())
             continue;
         const QString mime = db.mimeTypeForUrl(url).name();
-        const KService::Ptr preferred = mime.isEmpty() ? KService::Ptr{} : KApplicationTrader::preferredService(mime);
+        const KService::Ptr preferred = mime.isEmpty() ? KService::Ptr{} : preferredApplication(mime);
         if (preferred && preferred->isApplication()) {
             const QString key = preferred->desktopEntryName();
             if (!groups.contains(key)) {
@@ -377,7 +458,8 @@ void OpenWithModel::openDefaults(const QStringList &itemUrls)
 
 bool OpenWithModel::setDefaultApplication(const QString &desktopEntry)
 {
-    if (m_mimeType.isEmpty() || desktopEntry.isEmpty())
+    const QString mimeType = m_resolvedMimeType;
+    if (mimeType.isEmpty() || desktopEntry.isEmpty())
         return false;
 
     const KService::Ptr service = KService::serviceByDesktopName(desktopEntry);
@@ -386,18 +468,84 @@ bool OpenWithModel::setDefaultApplication(const QString &desktopEntry)
         return false;
     }
 
-    KApplicationTrader::setPreferredService(m_mimeType, service);
-    m_defaultDesktopEntry = desktopEntry;
-    for (AppEntry &entry : m_apps)
-        entry.isDefault = entry.desktopEntry == desktopEntry;
+    KApplicationTrader::setPreferredService(mimeType, service);
+    applyDefaultToAliases(mimeType, service->storageId());
+    pendingDefaults().insert(mimeType, desktopEntry);
+    refresh();
 
-    if (!m_apps.isEmpty())
-        emit dataChanged(index(0, 0), index(m_apps.size() - 1, 0), {IsDefaultRole});
-    emit defaultChanged();
-    rebuildQuickApps();
-
-    QProcess::startDetached(QStringLiteral("kbuildsycoca6"), QStringList{});
+    // Owned by the application: closing this pane must not stop the rebuild.
+    auto *process = new QProcess(QCoreApplication::instance());
+    const auto settle = [process, mimeType, desktopEntry, model = QPointer<OpenWithModel>(this)]() {
+        process->deleteLater();
+        // KSycoca notices a new cache file only every 1.5 seconds.
+        QTimer::singleShot(2000, QCoreApplication::instance(), [mimeType, desktopEntry, model]() {
+            if (pendingDefaults().value(mimeType) != desktopEntry)
+                return; // another application was chosen meanwhile
+            pendingDefaults().remove(mimeType);
+            const KService::Ptr effective = KApplicationTrader::preferredService(mimeType);
+            if (model && (!effective || effective->desktopEntryName() != desktopEntry))
+                emit model->error(QStringLiteral("The system did not accept the new default application."));
+        });
+    };
+    connect(process, &QProcess::finished, process, settle);
+    connect(process, &QProcess::errorOccurred, process, [settle](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            settle();
+    });
+    process->setStandardOutputFile(QProcess::nullDevice());
+    process->setStandardErrorFile(QProcess::nullDevice());
+    process->start(QStringLiteral("kbuildsycoca6"), QStringList{});
     return true;
+}
+
+QVariantList OpenWithModel::applicationChoices(const QString &filter) const
+{
+    const QString needle = searchable(filter.trimmed());
+    const auto matches = [&needle](const QString &name, const QString &genericName, const QString &desktopEntry) {
+        return needle.isEmpty() || searchable(name).contains(needle)
+            || searchable(genericName).contains(needle) || searchable(desktopEntry).contains(needle);
+    };
+    const auto row = [](const QString &name, const QString &iconName, const QString &desktopEntry, bool isDefault) {
+        return QVariantMap{{QStringLiteral("header"), false}, {QStringLiteral("name"), name},
+                           {QStringLiteral("iconName"), iconName}, {QStringLiteral("desktopEntry"), desktopEntry},
+                           {QStringLiteral("isDefault"), isDefault}};
+    };
+    const auto appendSection = [](QVariantList &result, const QString &section, const QVariantList &rows) {
+        if (rows.isEmpty())
+            return;
+        result.push_back(QVariantMap{{QStringLiteral("header"), true}, {QStringLiteral("name"), section}});
+        result += rows;
+    };
+
+    QSet<QString> listed;
+    QVariantList recommended;
+    for (const AppEntry &entry : m_apps) {
+        listed.insert(entry.desktopEntry);
+        const KService::Ptr service = KService::serviceByDesktopName(entry.desktopEntry);
+        if (matches(entry.name, service ? service->genericName() : QString(), entry.desktopEntry))
+            recommended.push_back(row(entry.name, entry.iconName, entry.desktopEntry, entry.isDefault));
+    }
+
+    KService::List services = KApplicationTrader::query([](const KService::Ptr &service) {
+        return service->isApplication() && !service->noDisplay() && !service->exec().isEmpty();
+    });
+    std::sort(services.begin(), services.end(), [](const KService::Ptr &a, const KService::Ptr &b) {
+        return QString::localeAwareCompare(a->name(), b->name()) < 0;
+    });
+    QVariantList others;
+    for (const KService::Ptr &service : std::as_const(services)) {
+        const QString desktopEntry = service->desktopEntryName();
+        if (desktopEntry.isEmpty() || listed.contains(desktopEntry))
+            continue;
+        listed.insert(desktopEntry);
+        if (matches(service->name(), service->genericName(), desktopEntry))
+            others.push_back(row(service->name(), service->icon(), desktopEntry, false));
+    }
+
+    QVariantList result;
+    appendSection(result, QStringLiteral("recommended"), recommended);
+    appendSection(result, QStringLiteral("all"), others);
+    return result;
 }
 
 QString OpenWithModel::nameForDesktopEntry(const QString &desktopEntry) const

@@ -52,6 +52,8 @@ optdepends=(
   'kio-extras: additional network and filesystem protocols'
   'kio-admin: authenticated administrator locations'
   'polkit: administrator authentication for file ownership and permissions'
+  'bluedevil: sending files via Bluetooth'
+  'bluez-obex: file transfer service required for sending via Bluetooth'
 )
 install=lurviko.install
 source=()

@@ -45,6 +45,47 @@ it. Dismissing the modal with Escape does not change the preference.
 
 Administrator locations retain their distinct tab color and **ADM** badge.
 Their navigation and workspace use the regular light, dark or Qt palette.
+**Show Target** and **Open Containing Folder** stay in the administrator view,
+in the same tab and in a new one. The search for another name of a hard link
+runs with your own rights, so it only covers folders you can read.
+
+## Sharing from the toolbar
+
+The toolbar has buttons for KDE Connect, Bluetooth and email next to
+**Properties**. They send the selected local files like the entries under
+**Share** in the context menu. KDE Connect lists the connected devices first;
+folders can be sent with KDE Connect only. A button is hidden when its program
+(or, for Bluetooth, an adapter) is missing, and all three when the toolbar is too
+narrow.
+
+## SFTP start page
+
+Opening **SFTP** in the sidebar lists saved servers, servers from
+`~/.ssh/config`, recent connections and the hosts in `~/.ssh/known_hosts`. The
+pencil on a tile edits a saved or configured server; the bin removes an entry.
+Removing asks first, except for a single recent connection or **Clear all** under
+recent connections. Recent connections are part of the navigation history, so
+they disappear from the history button too.
+
+Edits to `~/.ssh/config` change only the selected name. A block shared with other
+names is split, comments and other settings stay, and links are followed. The
+previous file is kept in `~/.ssh` as `<name>.lurviko.bak`. A block that contains
+`Include` is not removed; edit it by hand. Forgetting a known host also removes
+its hashed entries but keeps `@revoked` keys, and the server has to be confirmed
+at the next connection.
+
+An address without a folder (`sftp://host`) opens the home folder, and the
+address bar then shows that folder. **Show target** on a link follows the path on
+the server, in the same tab or a new one, and reports a target that is missing
+there.
+
+## Open With
+
+**Open With → More…** lists the applications made for the selected file type
+first, then every other installed application. Type to filter the list; Enter
+opens the first match. The default application is chosen in **Properties**; it
+also replaces entries for older names of the same type (such as `video/x-m4v`
+for `video/mp4`), which could otherwise override the choice.
 
 ## Directory size
 

@@ -87,6 +87,8 @@ public:
     Q_INVOKABLE bool createSymbolicLink(const QString &parentLocation, const QString &linkName, const QString &target);
     Q_INVOKABLE bool createHardLink(const QString &parentLocation, const QString &linkName, const QString &target);
     Q_INVOKABLE QVariantMap navigationTarget(const QString &target, const QString &basePath = QString()) const;
+    // Asks the server whether a target from navigationTarget() exists.
+    Q_INVOKABLE void checkRemoteTarget(const QString &itemUrl);
     Q_INVOKABLE void findHardLinkPeer(const QString &sourceUrl);
     Q_INVOKABLE bool openTerminal(const QString &location);
     Q_INVOKABLE bool openKFind(const QString &location);
@@ -144,6 +146,7 @@ public:
                                      const QStringList &paths);
 
 signals:
+    void remoteTargetChecked(const QString &itemUrl, bool exists);
     void lastErrorChanged();
     void canPasteChanged();
     void clipboardChanged();

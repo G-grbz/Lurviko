@@ -46,6 +46,19 @@ public:
     // an empty path are left out (an empty path opens the home folder).
     Q_INVOKABLE QString buildUrl(const QString &host, const QString &user, int port, const QString &path) const;
 
+    // Changes to the SSH client's own files. Everything else in the file stays
+    // as written, and the previous content is kept as <name>.lurviko.bak in
+    // ~/.ssh. They return "" on success, otherwise the reason.
+    //
+    // Removes an alias from every Host line; a block without any alias left
+    // is removed.
+    Q_INVOKABLE QString removeConfigHost(const QString &alias);
+    // Changes only this alias: a block shared with other aliases is split.
+    Q_INVOKABLE QString updateConfigHost(const QString &alias, const QString &newAlias,
+                                         const QString &hostName, const QString &user, int port);
+    // [{ host, port }]: forgets the trusted keys, hashed entries included.
+    Q_INVOKABLE QString removeKnownHosts(const QVariantList &hosts);
+
     void setSshDirectoryForTest(const QString &directory) { m_sshDirectory = directory; }
     void setAvahiProgramForTest(const QString &program) { m_avahi = program; }
 
@@ -68,5 +81,7 @@ private:
     quint64 m_generation = 0;
     QList<QPointer<QProcess>> m_processes;
     int m_pendingDiscovery = 0;
+    void loadHosts();
     void stopDiscovery();
+    QString rewriteSshFile(const QString &file, const QByteArray &before, const QByteArray &after) const;
 };

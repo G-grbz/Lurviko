@@ -66,6 +66,30 @@ private slots:
         QuickAccessModel restored; QCOMPARE(restored.recentLocations(), before);
     }
 
+    void removedLocationsStayRemoved()
+    {
+        QuickAccessModel model;
+        for (const char *location : {"sftp://nas/srv", "sftp://router", "sftp://me@nas:2222/data"})
+            model.setLastLocation(location);
+        QCOMPARE(model.recentLocations().size(), 3);
+        QSignalSpy changed(&model, &QuickAccessModel::recentLocationsChanged);
+        model.removeRecentLocations({"sftp://router"});
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(model.lastLocation(), QString("sftp://me@nas:2222/data"));
+        model.removeRecentLocations({"sftp://unknown"});
+        QCOMPARE(changed.count(), 1);
+        // The last location must not bring a removed entry back.
+        model.removeRecentLocations({"sftp://me@nas:2222/data"});
+        QCOMPARE(changed.count(), 2);
+        QCOMPARE(model.lastLocation(), QString("sftp://nas/srv"));
+        QuickAccessModel restored;
+        QCOMPARE(restored.recentLocations(), model.recentLocations());
+        QCOMPARE(restored.recentLocations().size(), 1);
+        restored.removeRecentLocations({"sftp://nas/srv"});
+        QVERIFY(restored.recentLocations().isEmpty() && restored.lastLocation().isEmpty());
+        QVERIFY(QuickAccessModel().recentLocations().isEmpty());
+    }
+
     void uniqueTenLocationsPersist()
     {
         QTemporaryDir fixture;

@@ -271,7 +271,7 @@ Available profiles: `default`, `wayland`, `wayland-opengl`, `x11`, `x11-opengl`,
 | Administrator locations | `kio-admin` and a functioning Polkit agent |
 | Administrator file ownership and permissions | `polkit` (`pkexec`), a functioning Polkit agent, and the installed Lurviko access helper |
 | Terminal, external search, disk usage | Your configured terminal; optional `kfind`, `filelight` |
-| Device/Bluetooth sending | Optional KDE Connect/Bluetooth tools |
+| Device/Bluetooth sending | Optional KDE Connect; for Bluetooth, BlueDevil (or another sending tool) and BlueZ's OBEX service (`bluez-obex`, on Debian and Fedora `bluez-obexd`) |
 | Git status badges | Optional `git` executable; no Git library is required |
 | Film metadata | A user-provided TMDB read-access token in settings or `TMDB_API_TOKEN` |
 

@@ -12,6 +12,7 @@
 #include <QDirIterator>
 #include <QElapsedTimer>
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
 #include <QDBusInterface>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
@@ -48,6 +49,7 @@
 #include <unistd.h>
 #include <openssl/crypto.h>
 
+#include <KIO/StatJob>
 #include <KIO/CopyJob>
 #include <KIO/FileCopyJob>
 #include <KIO/BatchRenameJob>
@@ -1473,8 +1475,65 @@ bool FileOperations::createHardLink(const QString &parentLocation, const QString
     return true;
 }
 
+namespace {
+
+QUrl administratorUrl(const QString &path)
+{
+    // Keep the empty authority: folders are listed as admin:///path.
+    QUrl url(QStringLiteral("admin:///"));
+    url.setPath(path);
+    return url;
+}
+
+QVariantMap administratorTarget(const QString &target, const QUrl &base)
+{
+    const QString path = QDir::cleanPath(QDir(QFileInfo(base.path()).path()).absoluteFilePath(target));
+    struct stat st {};
+    // The unprivileged process may not look into the folder. Only a definite
+    // answer means "missing"; the administrator view shows the rest.
+    const bool missing = ::lstat(QFile::encodeName(path).constData(), &st) != 0
+        && (errno == ENOENT || errno == ENOTDIR);
+    return {{QStringLiteral("itemUrl"), administratorUrl(path).toString()},
+            {QStringLiteral("parentLocation"), administratorUrl(QFileInfo(path).path()).toString()},
+            {QStringLiteral("localPath"), path},
+            {QStringLiteral("exists"), !missing}};
+}
+
+}
+
 QVariantMap FileOperations::navigationTarget(const QString &target, const QString &basePath) const
 {
+    // Links seen through admin:/ stay in the administrator view. Their target
+    // arrives as written in the link (KIO gives no local path), so a relative
+    // one starts at the folder that contains the link.
+    const QUrl base(basePath.trimmed());
+    if (base.scheme() == QStringLiteral("admin")) {
+        const QUrl url(target.trimmed());
+        QString path;
+        if (url.isLocalFile() || url.scheme() == base.scheme())
+            path = url.path();
+        else if (url.scheme().isEmpty() || target.trimmed().startsWith(QLatin1Char('/')))
+            path = target.trimmed();
+        if (!path.isEmpty())
+            return administratorTarget(path, base);
+    }
+    // Links on a server (sftp://host/...) hold a path on that server. It must
+    // not be looked up on this computer.
+    if (!base.isLocalFile() && !base.scheme().isEmpty() && !base.host().isEmpty() && !target.isEmpty()
+            && !target.startsWith(base.scheme() + QStringLiteral("://"), Qt::CaseInsensitive)
+            && !target.startsWith(QStringLiteral("file:///"), Qt::CaseInsensitive)) {
+        const QString path = QDir::cleanPath(target.startsWith(QLatin1Char('/'))
+            ? target : QFileInfo(base.path()).path() + QLatin1Char('/') + target);
+        QUrl item = base.adjusted(QUrl::RemoveQuery | QUrl::RemoveFragment);
+        item.setPath(path);
+        QUrl parent = item;
+        parent.setPath(QFileInfo(path).path());
+        return {{QStringLiteral("itemUrl"), item.toString()},
+                {QStringLiteral("parentLocation"), parent.toString()},
+                {QStringLiteral("remote"), true},
+                {QStringLiteral("exists"), true}};
+    }
+
     QVariantMap result;
     const QString raw = target.trimmed();
     if (raw.isEmpty())
@@ -1519,14 +1578,29 @@ QVariantMap FileOperations::navigationTarget(const QString &target, const QStrin
     return result;
 }
 
+void FileOperations::checkRemoteTarget(const QString &itemUrl)
+{
+    auto *job = KIO::stat(QUrl(itemUrl), KIO::StatJob::SourceSide, KIO::StatBasic, KIO::HideProgressInfo);
+    connect(job, &KJob::result, this, [this, job, itemUrl] {
+        // Only a definite answer means "missing". Opening the folder reports
+        // any other problem, such as a lost connection.
+        emit remoteTargetChecked(itemUrl, job->error() != KIO::ERR_DOES_NOT_EXIST);
+    });
+}
+
 void FileOperations::findHardLinkPeer(const QString &sourceUrl)
 {
     const QUrl url = toUrl(sourceUrl);
-    if (!url.isLocalFile()) {
+    // admin:/ shows the same local filesystem; its peers stay in that view.
+    const bool administrator = url.scheme() == QStringLiteral("admin");
+    if (!url.isLocalFile() && !administrator) {
         emit hardLinkPeerResolved(sourceUrl, QString(), QStringLiteral("Hard links are local filesystem entries."));
         return;
     }
-    const QString sourcePath = QDir::cleanPath(url.toLocalFile());
+    const auto peerUrl = [administrator](const QString &path) {
+        return (administrator ? administratorUrl(path) : QUrl::fromLocalFile(path)).toString();
+    };
+    const QString sourcePath = QDir::cleanPath(administrator ? url.path() : url.toLocalFile());
     struct stat sourceStat {};
     const QByteArray nativeSource = QFile::encodeName(sourcePath);
     if (::lstat(nativeSource.constData(), &sourceStat) != 0 || !S_ISREG(sourceStat.st_mode) || sourceStat.st_nlink < 2) {
@@ -1545,7 +1619,7 @@ void FileOperations::findHardLinkPeer(const QString &sourceUrl)
         const QByteArray nativeCandidate = QFile::encodeName(path);
         if (::lstat(nativeCandidate.constData(), &st) == 0
                 && st.st_dev == sourceStat.st_dev && st.st_ino == sourceStat.st_ino) {
-            emit hardLinkPeerResolved(sourceUrl, QUrl::fromLocalFile(path).toString(), QString());
+            emit hardLinkPeerResolved(sourceUrl, peerUrl(path), QString());
             return;
         }
     }
@@ -1564,13 +1638,13 @@ void FileOperations::findHardLinkPeer(const QString &sourceUrl)
 
     auto *process = new QProcess(this);
     connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-            [this, process, sourceUrl](int exitCode, QProcess::ExitStatus status) {
+            [this, process, sourceUrl, peerUrl](int exitCode, QProcess::ExitStatus status) {
         const QString output = QString::fromLocal8Bit(process->readAllStandardOutput()).trimmed();
         const QString errorOutput = QString::fromLocal8Bit(process->readAllStandardError()).trimmed();
         process->deleteLater();
         if (!output.isEmpty()) {
             const QString peerPath = output.section(QLatin1Char('\n'), 0, 0).trimmed();
-            emit hardLinkPeerResolved(sourceUrl, QUrl::fromLocalFile(peerPath).toString(), QString());
+            emit hardLinkPeerResolved(sourceUrl, peerUrl(peerPath), QString());
             return;
         }
         if (status != QProcess::NormalExit || exitCode != 0 || output.isEmpty()) {
@@ -2897,6 +2971,20 @@ bool FileOperations::shareViaBluetooth(const QStringList &sourceUrls)
         setLastError(error);
         emit operationFinished(false, error, false);
         return false;
+    }
+
+    // Every sending tool hands the files to BlueZ's OBEX daemon, which
+    // distributions package separately. Without it the tool opens and only then
+    // fails with "org.bluez.obex: the name is not activatable".
+    if (auto *bus = QDBusConnection::sessionBus().interface()) {
+        const QString service = QStringLiteral("org.bluez.obex");
+        const QDBusReply<QStringList> activatable = bus->activatableServiceNames();
+        if (activatable.isValid() && !activatable.value().contains(service) && !bus->isServiceRegistered(service)) {
+            const QString message = QStringLiteral("Install the 'bluez-obex' package ('bluez-obexd' on Debian and Fedora) to send files via Bluetooth.");
+            setLastError(message);
+            emit operationFinished(false, message, false);
+            return false;
+        }
     }
 
     QStringList args;

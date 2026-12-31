@@ -39,6 +39,7 @@ public:
     Q_INVOKABLE bool contains(const QString &location) const;
     Q_INVOKABLE void setLastLocation(const QString &location);
     Q_INVOKABLE bool pruneRecentLocations();
+    Q_INVOKABLE void removeRecentLocations(const QStringList &locations);
 
 signals:
     void countChanged();
