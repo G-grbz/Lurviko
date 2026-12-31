@@ -227,6 +227,8 @@ Rectangle {
     property int pendingTabScrollAttempts: 0
     property var pendingNavigationSelection: null
     property string pendingNavigationPrimaryUrl: ""
+    // Folder that was just left for one of its parents; selected there.
+    property string pendingReturnUrl: ""
     // Fresh navigation starts at the top; Back/Forward restores its saved view.
     property string pendingNavigationTopLocation: ""
     property bool pendingResultSelection: false
@@ -1572,6 +1574,7 @@ Rectangle {
         pendingTabScrollAttempts = 0
         pendingNavigationSelection = null
         pendingNavigationPrimaryUrl = ""
+        pendingReturnUrl = ""
         tabScrollSnapshotTimer.stop()
         tabScrollRestoreRetry.stop()
         // A tab switch is not navigation inside the tab; do not let the normal
@@ -1588,6 +1591,35 @@ Rectangle {
         prepareTabScrollRestore(location, state ? state.viewScrollY : 0)
         pendingNavigationSelection = state && state.selectedUrls ? state.selectedUrls.slice() : []
         pendingNavigationPrimaryUrl = state ? String(state.selectedUrl || "") : ""
+        rememberReturnFolder(location)
+    }
+
+    // Call before leaving the current folder for `location`.
+    function rememberReturnFolder(location) {
+        // In a file dialog a selected folder would be the answer instead of
+        // the folder that is open.
+        pendingReturnUrl = root.pickerMode ? "" : directory.childTowards(location)
+    }
+
+    function selectReturnFolder() {
+        if (!pendingReturnUrl.length || directory.loading)
+            return
+        const index = directory.indexOfUrl(pendingReturnUrl)
+        pendingReturnUrl = ""
+        if (index < 0)
+            return
+        const url = directory.itemAt(index).itemUrl
+        setSelectedUrls([url], index, index)
+        if (root.columnsMode) {
+            root.focusResultIndex(index)
+            return
+        }
+        // Keep the viewport when the folder is visible in it.
+        const view = root.directoryView()
+        const before = view.contentY
+        view.positionViewAtIndex(index, root.gridMode ? GridView.Contain : ListView.Contain)
+        if (Math.abs(view.contentY - before) > 1)
+            root.focusResultIndex(index)
     }
 
     function restorePendingTabScroll() {
@@ -1629,6 +1661,7 @@ Rectangle {
                 root.pendingNavigationSelection = null
                 root.pendingNavigationPrimaryUrl = ""
             }
+            root.selectReturnFolder()
         })
     }
 
@@ -1676,6 +1709,8 @@ Rectangle {
         view.contentY = view.originY
         clearSelection()
         focusDirectoryView()
+        if (pendingReturnUrl.length)
+            Qt.callLater(root.selectReturnFolder)
     }
 
     function setPrimaryFromItem(item, index) {
@@ -3534,6 +3569,9 @@ Rectangle {
         pendingNavigationSelection = null
         pendingNavigationPrimaryUrl = ""
         tabScrollRestoreRetry.stop()
+        rememberReturnFolder(location)
+        if (pendingExternalRevealUrl.length)
+            pendingReturnUrl = ""
         const keepSearchInput = pendingExternalRevealUrl.length > 0
                                 && locationsEquivalent(pendingExternalRevealLocation, location)
         if (searchVisible && !keepSearchInput) {
@@ -4099,8 +4137,11 @@ Rectangle {
             root.handleDirectoryLocationChanged(model)
             // Cached columns do not emit another loading/refresh signal.
             // Keep their viewport and finish any saved tab restoration here.
-            if (model && !model.loading && root.columnsMode)
+            if (model && !model.loading && root.columnsMode) {
                 root.pendingNavigationTopLocation = ""
+                if (root.pendingReturnUrl.length && root.pendingTabScrollOffset < 0)
+                    Qt.callLater(root.selectReturnFolder)
+            }
             if (root.pendingTabScrollOffset >= 0) Qt.callLater(root.restorePendingTabScroll)
         }
     }

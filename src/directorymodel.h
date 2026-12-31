@@ -158,6 +158,9 @@ public:
     Q_INVOKABLE QVariantList itemsForUrls(const QStringList &urls) const;
     Q_INVOKABLE QVariantList allItemUrls() const;
     Q_INVOKABLE int indexOfUrl(const QString &itemUrl) const;
+    // The entry of `ancestor` that leads to the current location: "a" for
+    // /x when /x/a/b is open. "" when `ancestor` does not contain it.
+    Q_INVOKABLE QString childTowards(const QString &ancestor) const;
     // The given URLs that still have a row, in their original order. One pass
     // over the model instead of indexOfUrl() per URL, which made large
     // selections (select all on tens of thousands of results) quadratic.

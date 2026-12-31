@@ -124,6 +124,79 @@ ApplicationWindow {
         invoke(page, "goBack", QVariant::fromValue(static_cast<QObject *>(pane)));
         require(until([&] { return !directory->loading() && directory->rowCount() == 300 && pane->property("pendingTabScrollOffset").toDouble() < 0; }), "return to parent");
     }
+    // Leaving a folder for one of its parents selects the way back, from the
+    // path bar over several levels, with Up and with Back.
+    const QString album = base + "/folder-250/Ekran Görüntüleri #1 100%/2026";
+    require(QDir().mkpath(album), "nested folders");
+    const auto url = [](const QString &path) { return QUrl::fromLocalFile(path).toString(); };
+    const auto opened = [&](const QString &path) {
+        return until([&] { return !directory->loading() && directory->location() == url(path) && pane->property("pendingTabScrollOffset").toDouble() < 0; });
+    };
+    const auto returned = [&](const QString &folder, const QString &child, const QString &what) {
+        const bool selected = until([&] { return !directory->loading() && directory->location() == url(folder)
+            && pane->property("selectedUrl").toString() == url(child); });
+        require(selected, qPrintable(what + ": " + directory->location() + " selected=" + pane->property("selectedUrl").toString()));
+        pause(150);
+        require(pane->property("selectedUrl").toString() == url(child) && pane->property("selectedCount").toInt() == 1,
+                qPrintable(what + " keeps the selection"));
+    };
+    for (bool gridMode : {true, false}) {
+        pane->setProperty("gridMode", gridMode); pause(100);
+        auto view = findView(pane, gridMode ? "fileGridView" : "fileListView");
+        invoke(pane, "navigateTo", album);
+        require(opened(album), "nested folder opens");
+        invoke(pane, "navigateTo", base + "/"); // as written by the path bar
+        returned(base, base + "/folder-250", "path bar");
+        require(view->property("contentY").toDouble() - view->property("originY").toDouble() > 500, "path bar scrolls to the folder");
+        invoke(pane, "navigateTo", album);
+        require(opened(album), "nested folder opens again");
+        QMetaObject::invokeMethod(pane, "navigateUp");
+        returned(QFileInfo(album).path(), album, "Up");
+        QMetaObject::invokeMethod(pane, "navigateUp");
+        returned(base + "/folder-250", QFileInfo(album).path(), "Up with special characters");
+        // Nothing selected when leaving, so only the way back can select it.
+        invoke(pane, "navigateTo", base);
+        require(opened(base), "parent opens");
+        pause(100);
+        QMetaObject::invokeMethod(pane, "clearSelection");
+        invoke(pane, "navigateTo", album);
+        require(opened(album), "nested folder opens from its parent");
+        invoke(page, "goBack", QVariant::fromValue(static_cast<QObject *>(pane)));
+        returned(base, base + "/folder-250", "Back");
+        // A folder elsewhere has no way back to show.
+        invoke(pane, "navigateTo", album);
+        require(opened(album), "nested folder opens once more");
+        invoke(pane, "navigateTo", base + "/folder-090");
+        require(opened(base + "/folder-090"), "sibling opens");
+        pause(150);
+        require(pane->property("selectedCount").toInt() == 0, "an unrelated folder opens without a selection");
+    }
+    // A file dialog would return the selected folder instead of the open one.
+    invoke(pane, "navigateTo", album);
+    require(opened(album), "nested folder opens in a dialog");
+    pane->setProperty("pickerMode", true);
+    QMetaObject::invokeMethod(pane, "navigateUp");
+    require(opened(QFileInfo(album).path()), "dialog goes up");
+    pause(200);
+    require(pane->property("selectedCount").toInt() == 0, "a file dialog selects nothing by itself");
+    pane->setProperty("pickerMode", false);
+    // Columns keep a model per folder, so ask the pane for the active one.
+    const QString previousMode = pane->property("viewMode").toString();
+    invoke(pane, "navigateTo", album);
+    require(opened(album), "nested folder opens before columns");
+    pane->setProperty("viewMode", "columns");
+    pause(200);
+    for (const QString &folder : {QFileInfo(album).path(), base + "/folder-250"}) {
+        const QString child = pane->property("currentLocation").toString();
+        QMetaObject::invokeMethod(pane, "navigateUp");
+        const bool selected = until([&] { return pane->property("currentLocation").toString() == url(folder)
+            && pane->property("selectedUrl").toString() == child; });
+        require(selected, qPrintable("Up in columns: " + pane->property("currentLocation").toString() + " selected=" + pane->property("selectedUrl").toString()));
+    }
+    pane->setProperty("viewMode", previousMode);
+    invoke(pane, "navigateTo", base);
+    require(until([&] { return pane->property("currentLocation").toString() == url(base); }), "columns close");
+    pause(200);
     const QString links = base + "/folder-090/links";
     QDir().mkpath(links + "/one"); QDir().mkpath(links + "/two"); QDir().mkpath(links + "/three");
     QFile target(links + "/three/target.txt");

@@ -279,6 +279,9 @@ ApplicationWindow {
                 shows(remote(parent), remote(target), name + " target in the new tab");
         }
         go(home);
+        require(QMetaObject::invokeMethod(pane, "navigateUp"), "goes up");
+        shows(remote(base), home, "Up on the server selects the folder it left");
+        go(home);
         select(remote(links + "/broken.txt"));
         evaluate("showSelectedLinkTarget(false)");
         require(until([&] { return toast.objectName() == "Target not found." || toast.objectName() == "Hedef bulunamadı."; }),

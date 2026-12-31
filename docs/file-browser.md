@@ -49,6 +49,10 @@ Their navigation and workspace use the regular light, dark or Qt palette.
 in the same tab and in a new one. The search for another name of a hard link
 runs with your own rights, so it only covers folders you can read.
 
+Opening a parent folder from the path bar, with **Up** or with **Back** selects
+the folder that was left and scrolls to it when needed. File dialogs do not, so
+that they return the open folder.
+
 ## Sharing from the toolbar
 
 The toolbar has buttons for KDE Connect, Bluetooth and email next to

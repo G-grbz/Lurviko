@@ -641,6 +641,29 @@ QVariantList DirectoryModel::allItemUrls() const
     return urls;
 }
 
+QString DirectoryModel::childTowards(const QString &ancestor) const
+{
+    const QUrl from = normalizeLocation(ancestor);
+    const QString scheme = m_location.scheme();
+    if (from.scheme() != scheme || scheme == QStringLiteral("category"))
+        return {};
+    // Cloud folders are identified by id, not by a path.
+    if (scheme == QStringLiteral("gdrive") || scheme == QStringLiteral("onedrive"))
+        return from != m_location && from == QUrl(parentLocation()) ? m_location.toString() : QString();
+    if (from.host() != m_location.host() || from.port() != m_location.port())
+        return {};
+    const auto cleanPath = [](const QUrl &url) { return QDir::cleanPath(QLatin1Char('/') + url.path()); };
+    QString prefix = cleanPath(from);
+    if (!prefix.endsWith(QLatin1Char('/')))
+        prefix += QLatin1Char('/');
+    const QString current = cleanPath(m_location);
+    if (!current.startsWith(prefix) || current.size() == prefix.size())
+        return {};
+    QUrl child = from;
+    child.setPath(prefix + current.mid(prefix.size()).section(QLatin1Char('/'), 0, 0));
+    return child.toString();
+}
+
 int DirectoryModel::indexOfUrl(const QString &itemUrl) const
 {
     const QString trimmed = itemUrl.trimmed();
